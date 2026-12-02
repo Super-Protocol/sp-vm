@@ -19,6 +19,7 @@ Run with: python3 -m unittest discover -s src/rootfs/tests -p 'test_*.py'
 
 import copy
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -533,6 +534,9 @@ class ReadAttestationTest(unittest.TestCase):
             text = qcnl.read_text(encoding="utf-8")
             self.assertIn("https://pccs.example/sgx/certification/v4/", text)
             self.assertIn('"use_secure_cert": true', text)
+            quoted = "https://pccs.example/sgx/certification/v4/?q=a\"b"
+            rendered = helper.render_qcnl(quoted, True)
+            self.assertIn(json.dumps(quoted), rendered)
             self.assertEqual(ca.read_text(encoding="utf-8"), CA_PEM)
             self.assertEqual(mode.read_text(encoding="utf-8").strip(), "offline")
 

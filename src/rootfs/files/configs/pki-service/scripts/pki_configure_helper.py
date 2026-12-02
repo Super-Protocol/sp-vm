@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import ipaddress
+import json
 import os
 import secrets
 import statistics
@@ -705,18 +706,16 @@ def read_attestation(config_data: dict) -> dict:
 
 
 def render_qcnl(pccs_url: str, use_secure_cert: bool) -> str:
-    secure = "true" if use_secure_cert else "false"
-    return (
-        "{\n"
-        f'  "pccs_url": "{pccs_url}",\n'
-        f'  "use_secure_cert": {secure},\n'
-        '  "pccs_api_version": "3.1",\n'
-        '  "retry_times": 6,\n'
-        '  "retry_delay": 10,\n'
-        '  "pck_cache_expire_hours": 168,\n'
-        '  "verify_collateral_cache_expire_hours": 168\n'
-        "}\n"
-    )
+    payload = {
+        "pccs_url": pccs_url,
+        "use_secure_cert": use_secure_cert,
+        "pccs_api_version": "3.1",
+        "retry_times": 6,
+        "retry_delay": 10,
+        "pck_cache_expire_hours": 168,
+        "verify_collateral_cache_expire_hours": 168,
+    }
+    return json.dumps(payload, indent=2) + "\n"
 
 
 def detect_cpu_type(cpu_type_path: Path = Path(SWARM_CPU_TYPE_FILE)) -> str:
@@ -753,6 +752,9 @@ def apply_tdx_collateral(
     attestation = read_attestation(config_data)
     mode_path.parent.mkdir(parents=True, exist_ok=True)
     qcnl_path.parent.mkdir(parents=True, exist_ok=True)
+    # Mode first: a crash while rewriting QCNL must not leave "online" next to
+    # a site URL, which would start the in-guest PCCS.
+    mode_path.write_text(attestation["mode"] + "\n", encoding="utf-8")
     if attestation["mode"] == "online":
         qcnl_path.write_text(
             render_qcnl(_LOCAL_PCCS_URL, False),
@@ -767,7 +769,6 @@ def apply_tdx_collateral(
         )
         ca_path.parent.mkdir(parents=True, exist_ok=True)
         ca_path.write_text(attestation["pccsCaPem"], encoding="utf-8")
-    mode_path.write_text(attestation["mode"] + "\n", encoding="utf-8")
     return attestation["mode"]
 
 

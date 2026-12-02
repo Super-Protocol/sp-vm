@@ -1,7 +1,7 @@
 #!/bin/bash
 # Select the TDX collateral source before quote generation or verification.
-# online starts the in-guest PCCS. offline leaves it stopped and trusts the
-# site CA written by the helper.
+# online starts the in-guest PCCS. offline stops it and trusts the site CA
+# written by the helper.
 
 set -euo pipefail
 
@@ -25,4 +25,7 @@ mode="$(tr -d '[:space:]' < "$mode_file")"
 if [[ "$mode" == "online" ]]; then
     systemctl start pccs.service
     systemctl is-active --quiet pccs.service
+else
+    systemctl stop pccs.service || true
+    systemctl disable pccs.service || true
 fi
