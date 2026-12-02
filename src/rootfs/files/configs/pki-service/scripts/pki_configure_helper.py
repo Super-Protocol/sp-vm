@@ -900,6 +900,9 @@ def run_apply_tdx_collateral(
         return 1
     try:
         config_data = load_swarm_config(config_path)
+        # Reject a non-tdx platform before QCNL or the site CA is written.
+        if read_attestation(config_data)["mode"] == "offline":
+            enforce_offline_platform()
         mode = apply_tdx_collateral(config_data, qcnl_path, ca_path, mode_path)
         log("INFO", f"TDX collateral mode '{mode}' written to {qcnl_path}")
         return 0

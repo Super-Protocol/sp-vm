@@ -25,7 +25,10 @@ mode="$(tr -d '[:space:]' < "$mode_file")"
 if [[ "$mode" == "online" ]]; then
     systemctl start pccs.service
     systemctl is-active --quiet pccs.service
-else
-    systemctl stop pccs.service || true
-    systemctl disable pccs.service || true
+elif systemctl cat pccs.service >/dev/null 2>&1; then
+    systemctl disable --now pccs.service
+    if systemctl is-active --quiet pccs.service; then
+        echo "offline attestation left pccs.service running" >&2
+        exit 1
+    fi
 fi

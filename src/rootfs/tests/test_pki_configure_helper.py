@@ -540,6 +540,36 @@ class ReadAttestationTest(unittest.TestCase):
             self.assertEqual(ca.read_text(encoding="utf-8"), CA_PEM)
             self.assertEqual(mode.read_text(encoding="utf-8").strip(), "offline")
 
+    def test_apply_collateral_rejects_non_tdx_before_writing(self):
+        data = {
+            "attestation": {
+                "mode": "offline",
+                "tdx": {
+                    "pccsUrl": "https://pccs.example/sgx/certification/v4/",
+                    "pccsCaPem": CA_PEM,
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.yaml"
+            config_path.write_text(yaml.dump(data), encoding="utf-8")
+            qcnl = root / "qcnl.conf"
+            ca = root / "pccs-site.crt"
+            mode = root / "mode"
+            original = helper.detect_cpu_type
+            helper.detect_cpu_type = lambda cpu_type_path=None: "tdx-azure"
+            try:
+                self.assertEqual(
+                    helper.run_apply_tdx_collateral(config_path, qcnl, ca, mode),
+                    1,
+                )
+            finally:
+                helper.detect_cpu_type = original
+            self.assertFalse(qcnl.exists())
+            self.assertFalse(ca.exists())
+            self.assertFalse(mode.exists())
+
     def test_cert_init_does_not_require_pccs_directly(self):
         unit = (SRC / "rootfs/files/configs/pki-service/systemd/pki-cert-init.service").read_text(
             encoding="utf-8"
