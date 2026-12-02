@@ -11,6 +11,10 @@
 #
 # The layer blobs are copied as they are stored in the registry, so an archive
 # weighs what the registry's compressed image weighs.
+#
+# Like fetch_private_releases.sh, every image is attempted before the script
+# gives up: ghcr grants are per package, and learning about one missing grant
+# per build is an hour per grant.
 
 set -euo pipefail
 
@@ -28,14 +32,41 @@ mkdir -p "$OUTPUT_DIR"
 authfile="$(mktemp)"
 trap 'rm -f "$authfile"' EXIT
 
-tr -d '\r\n' < "$TOKEN_FILE" \
-    | skopeo login --authfile "$authfile" --username oauth2 --password-stdin ghcr.io
+# ghcr accepts any username with a token as the password; a failure here is the
+# token, not a package grant, so it is worth separating from the copies below.
+if ! tr -d '\r\n' < "$TOKEN_FILE" \
+        | skopeo login --authfile "$authfile" --username oauth2 --password-stdin ghcr.io; then
+    echo "skopeo could not log in to ghcr.io: the build token is invalid or expired" >&2
+    exit 1
+fi
+
+declare -a failures=()
 
 while read -r name digest; do
     [ -n "${name:-}" ] || continue
     baked_assert_manifest_pin "$digest" "$name"
-    echo "copying ${SWARM_IMAGE_REPOSITORY}/${name}@${digest}"
-    skopeo copy --authfile "$authfile" \
-        "docker://${SWARM_IMAGE_REPOSITORY}/${name}@${digest}" \
-        "oci-archive:${OUTPUT_DIR}/${name}.tar:${BAKED_IMAGE_TAG}"
+    ref="${SWARM_IMAGE_REPOSITORY}/${name}@${digest}"
+    echo "copying ${ref}"
+    if skopeo copy --authfile "$authfile" \
+            "docker://${ref}" \
+            "oci-archive:${OUTPUT_DIR}/${name}.tar:${BAKED_IMAGE_TAG}"; then
+        continue
+    fi
+    rm -f "${OUTPUT_DIR}/${name}.tar"
+    # A package the token cannot read answers 403 on the token exchange, which
+    # skopeo reports as unauthorized - indistinguishable from a package that
+    # does not exist, so name both.
+    failures+=("${name}: the build token has no read:packages grant on ${SWARM_IMAGE_REPOSITORY}/${name}, or that digest is not in the package")
+    echo "FAILED: ${failures[-1]}" >&2
 done <<< "$BAKED_IMAGES"
+
+if [ "${#failures[@]}" -gt 0 ]; then
+    echo >&2
+    echo "${#failures[@]} baked container image(s) could not be copied:" >&2
+    printf '  - %s\n' "${failures[@]}" >&2
+    echo >&2
+    echo "The build token needs read:packages on EVERY package above." >&2
+    exit 1
+fi
+
+echo "all baked container images copied"
