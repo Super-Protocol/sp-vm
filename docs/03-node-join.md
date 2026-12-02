@@ -79,7 +79,16 @@ swarm_db:
     - "10.0.0.4:7946"
     - "10.0.0.5:7946"
     - "10.0.0.6:7946"
+  seed: true                  # on exactly one node of the deployment
+  bootstrap_before: "2026-12-02T18:35:00Z"
 ```
+
+`swarm_db.seed` and `swarm_db.bootstrap_before` are the seed rule, which decides
+which node of the deployment may *create* the Swarm nobody is going to hand
+around: see [Self-assembly: the seed rule instead of a rewritten
+configuration](02-first-vm-bootstrap.md#self-assembly-the-seed-rule-instead-of-a-rewritten-configuration).
+A node without `seed: true` discovers and enrols, which is the rest of this
+section.
 
 `pki_authority.caDiscovery` is the only field that selects this path, and it
 exists in no configuration an orchestrator writes, so every existing

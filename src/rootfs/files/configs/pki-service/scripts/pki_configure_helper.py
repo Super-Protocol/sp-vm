@@ -9,8 +9,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 
@@ -540,16 +541,462 @@ def read_network_id(pki_authority: dict, *, required: bool) -> str | None:
     return value.strip()
 
 
-def detect_self_assembly_state(swarm_db: dict, pki_authority: dict) -> str:
-    """The vm-mode decision for a self-assembling deployment (SUP-981).
+# --- SUP-982: the seed rule --------------------------------------------------
+
+# Nobody promotes a self-assembly node's config the way cluster.sh promotes a
+# bootstrap node's (scripts/azure/cluster.sh, promote_bootstrap_config), so the
+# node has to re-derive on EVERY boot whether it may create a swarm. The rule is
+# "permit-and-quiet" (docs/09-self-assembly.md, D3): three conditions, cheapest
+# first, and every refusal resolves `normal` instead of erroring - a node that
+# may not create a swarm can always enrol into one.
+SEED_QUIET_WINDOW_SECONDS = 600
+
+# Scratch state, NOT a health record: /run/sp-health holds one *.json per unit
+# and :9180 enumerates it on an unauthenticated port. Under /run all the same,
+# so the streak is per-boot by construction - which is required and not
+# incidental, because "has any peer served a CA since this node booted" is a
+# per-boot question.
+SEED_RUNTIME_DIR = "/run/sp-seed-rule"
+SEED_QUIET_SINCE_FILE = f"{SEED_RUNTIME_DIR}/quiet-since"
+
+SEED_PEER_PROBE_CONNECT_TIMEOUT_SECONDS = 2
+SEED_PEER_PROBE_TOTAL_TIMEOUT_SECONDS = 5
+SEED_PEER_PROBE_MAX_WORKERS = 16
+PEM_CERTIFICATE_MARKER = "-----BEGIN CERTIFICATE-----"
+
+# One class per outcome, published to /run/sp-health so the decision is readable
+# from outside the journal a -release guest cannot show.
+SEED_REASON_NOT_DECLARED = "seed-not-declared"
+SEED_REASON_WINDOW_CLOSED = "bootstrap-window-closed"
+SEED_REASON_PEER_SERVES_CA = "peer-serves-ca"
+SEED_REASON_QUIET_WINDOW = "seed-quiet-window"
+SEED_REASON_MAY_CREATE = "seed-may-create-swarm"
+
+SEED_RULE_RECORD = "pki-seed-rule"
+SEED_RULE_UNIT = "pki-vm-mode.service"
+# One attempt is bounded at 180s by pki-vm-mode.service and the next write
+# lands RestartSec=30 later, so this bounds one attempt with room to spare: an
+# `attempting` record left by a publisher systemd killed still goes stale.
+SEED_RULE_HEALTH_TTL_SECONDS = 300
+
+# EX_TEMPFAIL. `get-vm-mode` exits with this while the quiet window is still
+# being observed. It is a RETRY, not a verdict on this node: see
+# SeedRuleUndecided.
+SEED_RULE_UNDECIDED_EXIT_CODE = 75
+
+# A deployment-time + 2h window is what the template renders (ADR D3). Anything
+# an order of magnitude longer is a mis-rendered template that leaves the
+# creation window open for the cluster's whole life, which is the one input that
+# turns the accepted residual risk into a standing one. Warned about rather than
+# refused: the field is an operator's to choose, and refusing would strand a
+# cluster that is otherwise fine.
+SEED_WINDOW_SANITY_WARNING_SECONDS = 24 * 60 * 60
+
+
+def format_rfc3339(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_bootstrap_before(swarm_db: dict, *, required: bool) -> datetime | None:
+    """`swarm_db.bootstrap_before` as an aware UTC instant, or None when absent.
+
+    Parsed on every self-assembly node and not only on the seed, so a typo in
+    the one field a template renders identically everywhere fails on the first
+    node to boot rather than on the single node whose decision needs it.
+
+    Both YAML shapes are accepted because PyYAML already turns an UNQUOTED
+    RFC 3339 scalar into a `datetime` - converted to UTC and with the tzinfo
+    dropped - while a quoted one arrives as a string. A naive value is therefore
+    read as UTC, which is exactly what PyYAML means by it.
+    """
+    value = swarm_db.get("bootstrap_before")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise ValueError(
+                "Invalid config: 'swarm_db.seed' is true, so "
+                "'swarm_db.bootstrap_before' must be an RFC 3339 instant such as "
+                "'2026-12-02T16:35:00Z'. Without a deadline, a seed that comes "
+                "back after the whole cluster was lost silently creates an empty "
+                "replacement (docs/09-self-assembly.md, D3)"
+            )
+        return None
+
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        raise ValueError(
+            "Invalid config: 'swarm_db.bootstrap_before' must name an instant, not "
+            f"just a date: got '{value.isoformat()}'"
+        )
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError as error:
+            raise ValueError(
+                "Invalid config: 'swarm_db.bootstrap_before' must be an RFC 3339 "
+                f"instant such as '2026-12-02T16:35:00Z': {error}"
+            ) from error
+    else:
+        raise ValueError(
+            "Invalid config: 'swarm_db.bootstrap_before' must be an RFC 3339 string"
+        )
+
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def seed_probe_curl() -> str:
+    """The curl binary. Overridable so the probe itself can be tested."""
+    return os.environ.get("SP_CURL", "/usr/bin/curl")
+
+
+def seed_quiet_since_path() -> Path:
+    return Path(os.environ.get("SP_SEED_QUIET_SINCE_FILE", SEED_QUIET_SINCE_FILE))
+
+
+def probe_peer_serves_ca(server: str) -> bool:
+    """True iff `server` answered the CA endpoint with a PEM certificate.
+
+    The same unauthenticated request CA discovery makes (docs/03-node-join.md,
+    "CA discovery"), and the same one cluster.sh's `fetch_ca` and
+    sp-node-serving-probe make, with TLS verification off: the trust anchor that
+    would let this node verify the server is the very thing it is asking for.
+    Nothing from the response is used beyond "a PEM arrived" - verifying the
+    root belongs to the sync client, which runs later and against this same
+    list.
+    """
+    result = subprocess.run(
+        [
+            seed_probe_curl(),
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--insecure",
+            "--connect-timeout", str(SEED_PEER_PROBE_CONNECT_TIMEOUT_SECONDS),
+            "--max-time", str(SEED_PEER_PROBE_TOTAL_TIMEOUT_SECONDS),
+            f"https://{server}/api/v1/pki/certs/ca",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        log("INFO", f"Peer {server} serves no CA (curl exit {result.returncode})")
+        return False
+    if PEM_CERTIFICATE_MARKER not in result.stdout:
+        log("WARN", f"Peer {server} answered the CA endpoint without a PEM certificate")
+        return False
+    log("INFO", f"Peer {server} serves a CA")
+    return True
+
+
+def probe_peers_serving_ca(servers: list[str]) -> list[str]:
+    """Which of `servers` serve a CA right now, in the order they were given.
+
+    A probe that could not RUN is not evidence of silence, and silence is the
+    one observation that lets a seed create a swarm. A missing curl would
+    otherwise read as "no peer answered" on every peer at once - the exact input
+    that forks a live cluster - so a raised probe fails the whole decision and
+    leaves the retry to systemd.
+    """
+    if not servers:
+        return []
+
+    serving: set[str] = set()
+    worker_count = min(SEED_PEER_PROBE_MAX_WORKERS, len(servers))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = {
+            executor.submit(probe_peer_serves_ca, server): server
+            for server in servers
+        }
+        for future in concurrent.futures.as_completed(futures):
+            server = futures[future]
+            try:
+                answered = future.result()
+            except Exception as error:
+                raise RuntimeError(
+                    f"The CA probe for peer {server} could not run: {error}. "
+                    "Refusing to read a probe that never happened as silence"
+                ) from error
+            if answered:
+                serving.add(server)
+
+    return [server for server in servers if server in serving]
+
+
+class SeedRuleVerdict(NamedTuple):
+    """What the seed rule decided on one boot attempt.
+
+    `mode` is None when the rule has NOT decided: the quiet window is still
+    being observed and this attempt has to be retried. `conditions` carries only
+    the conditions that were actually evaluated, so the published record never
+    claims a check the rule short-circuited past.
+    """
+
+    mode: str | None
+    reason_class: str
+    reason: str
+    quiet_since: datetime | None
+    serving: tuple[str, ...]
+    conditions: dict
+
+
+class SeedRuleUndecided(Exception):
+    """The quiet window is still being observed; retry the attempt.
+
+    Not a failure of this node. `get-vm-mode` deliberately leaves
+    /etc/swarm/swarm-vm-mode UNWRITTEN and exits non-zero, so that neither
+    pki-cert-init nor pki-authority-sync can act on a half-made decision and so
+    pki-vm-mode.service's existing Restart=on-failure/RestartSec=30 loop owns
+    the retry. That is the SUP-375 contract applied unchanged: one bounded
+    attempt per start, no new timer, and no unit timeout raised to fit a 10
+    minute wait inside a 180 second attempt.
+    """
+
+    def __init__(self, verdict: SeedRuleVerdict):
+        super().__init__(verdict.reason)
+        self.verdict = verdict
+
+
+def seed_rule_verdict(
+    *,
+    seed: bool | None,
+    bootstrap_before: datetime | None,
+    now: datetime,
+    probe_serving,
+    quiet_since: datetime | None,
+    quiet_window_seconds: int = SEED_QUIET_WINDOW_SECONDS,
+) -> SeedRuleVerdict:
+    """The permit-and-quiet rule, as a function of its inputs only.
+
+    Three conditions (docs/09-self-assembly.md, D3), each one a refusal that
+    resolves `normal`:
+
+    1. `swarm_db.seed: true` - a worker can never create a swarm, however the
+       network behaves, so two nodes of one deployment can never both `init`;
+    2. now is before `swarm_db.bootstrap_before` - the only condition that can
+       tell "a cluster that never existed" from "a cluster whose nodes all
+       happen to be down", because that difference is not observable from the
+       network at all;
+    3. no peer has served a CA for a continuous `quiet_window_seconds` - this is
+       what makes the seed's OWN reboot safe, and it is what
+       promote_bootstrap_config achieves today by rewriting the config.
+
+    `probe_serving` is a callable and not a list on purpose: the conditions are
+    ordered cheapest first, and a node that fails (1) or (2) must not put a
+    request on the network to find out something it has already been refused.
+    The verdict is still a function of its inputs - the same seed, clock and
+    probe results give the same verdict - and that is what makes every row of
+    the D3 failure-mode table testable without an Azure deployment, exactly as
+    `boot_guard_verdict` is on the OpenStack side.
+    """
+    conditions = {"seed_declared": seed is True}
+
+    if seed is not True:
+        return SeedRuleVerdict(
+            "normal",
+            SEED_REASON_NOT_DECLARED,
+            "'swarm_db.seed' is not true, so this node never creates a swarm: "
+            "enrolling and discovering the CA from its peers",
+            None,
+            (),
+            conditions,
+        )
+
+    if bootstrap_before is None:
+        # read_bootstrap_before refuses this config before the rule is reached;
+        # a caller that skipped it must not get a seed with no deadline.
+        raise ValueError(
+            "Invalid config: 'swarm_db.seed' is true, so "
+            "'swarm_db.bootstrap_before' must be an RFC 3339 instant"
+        )
+
+    conditions["creation_window_open"] = now < bootstrap_before
+    if not conditions["creation_window_open"]:
+        return SeedRuleVerdict(
+            "normal",
+            SEED_REASON_WINDOW_CLOSED,
+            f"the creation window closed at {format_rfc3339(bootstrap_before)} and "
+            f"it is now {format_rfc3339(now)}: this seed enrols rather than create "
+            "a second swarm, and waits for as long as that takes",
+            None,
+            (),
+            conditions,
+        )
+
+    serving = tuple(probe_serving())
+    conditions["no_peer_serves_ca"] = not serving
+    if serving:
+        return SeedRuleVerdict(
+            "normal",
+            SEED_REASON_PEER_SERVES_CA,
+            f"{len(serving)} peer(s) already serve a CA: this seed enrols into the "
+            "swarm it created rather than create a second one",
+            None,
+            serving,
+            conditions,
+        )
+
+    if quiet_since is None or quiet_since > now:
+        # quiet_since > now is a clock that went backwards mid-window. The
+        # streak restarts rather than being credited: a seed must never be
+        # handed a window it did not observe.
+        return SeedRuleVerdict(
+            None,
+            SEED_REASON_QUIET_WINDOW,
+            f"no peer serves a CA; observing the {quiet_window_seconds}s quiet "
+            "window before this seed may create a swarm",
+            now,
+            (),
+            conditions,
+        )
+
+    elapsed = int((now - quiet_since).total_seconds())
+    if elapsed >= quiet_window_seconds:
+        return SeedRuleVerdict(
+            "init",
+            SEED_REASON_MAY_CREATE,
+            f"no peer served a CA for {elapsed}s of a {quiet_window_seconds}s quiet "
+            f"window, and the creation window is open until "
+            f"{format_rfc3339(bootstrap_before)}: creating the swarm",
+            quiet_since,
+            (),
+            conditions,
+        )
+
+    return SeedRuleVerdict(
+        None,
+        SEED_REASON_QUIET_WINDOW,
+        f"no peer serves a CA; {elapsed}s of {quiet_window_seconds}s of quiet "
+        "observed before this seed may create a swarm",
+        quiet_since,
+        (),
+        conditions,
+    )
+
+
+def read_quiet_since(path: Path) -> datetime | None:
+    """The start of the current silence streak, as epoch seconds in a file.
+
+    Validated by CONTENT, not existence: an empty or non-numeric sentinel means
+    "no streak" and is rewritten, the same lesson sp-node-serving-probe's
+    first-run sentinel paid for. A truncated file is not hypothetical, because
+    the write truncates before it writes.
+    """
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    try:
+        return datetime.fromtimestamp(int(text), tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        log("WARN", f"Ignoring an unusable quiet-window sentinel in {path}: {text!r}")
+        return None
+
+
+def persist_quiet_since(path: Path, moment: datetime | None) -> None:
+    """Record the start of the current silence streak, or clear it.
+
+    Cleared by every verdict that did NOT come from the window - a worker, a
+    closed window, a peer that answered - so a stale sentinel can never feed a
+    later decision. An `init` verdict KEEPS it, so that re-running `get-vm-mode`
+    in the same boot gives `init` again rather than restarting a window whose
+    answer is already written to /etc/swarm/swarm-vm-mode.
+
+    A streak that cannot be written never completes, so the seed keeps probing
+    and never creates a swarm. That is the safe direction, so the failure is
+    logged rather than raised.
+    """
+    if moment is None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            log("WARN", f"Could not clear the quiet-window sentinel {path}: {error}")
+        return
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f"{path.name}.tmp")
+        temporary.write_text(f"{int(moment.timestamp())}\n", encoding="utf-8")
+        temporary.replace(path)
+    except OSError as error:
+        log("WARN", f"Could not record the quiet-window start in {path}: {error}")
+
+
+def publish_seed_rule_health(verdict: SeedRuleVerdict) -> None:
+    """Publish the seed rule's verdict to /run/sp-health.
+
+    Every field is COMPOSED here, never captured: the class is one of five
+    literals in this module, the reason is those literals plus counts and
+    instants this module computed, and the booleans are the conditions the rule
+    actually evaluated. No byte of a peer's response reaches the record, and
+    neither does a peer address - `authority_servers` in
+    pki-authority-sync.json already names them, and :9180 is plain HTTP on a
+    port opened with no source restriction.
+
+    `gate` is FALSE. The gate for pki-vm-mode.service is already published by
+    sp-boot-attempt as pki-vm-mode.json; this is a second, non-gate record for
+    the same unit saying WHICH of the three conditions decided. A second gate
+    record would make the rollup count one gate twice.
+    """
+    publisher = os.environ.get("SP_HEALTH_PUBLISH", "/usr/local/bin/sp-health-publish")
+    if not os.access(publisher, os.X_OK):
+        log("INFO", f"No health publisher at {publisher}: seed-rule record not written")
+        return
+
+    undecided = verdict.mode is None
+    arguments = [
+        publisher,
+        "--unit", SEED_RULE_UNIT,
+        "--record", SEED_RULE_RECORD,
+        "--state", "attempting" if undecided else "ok",
+        "--reason-class", verdict.reason_class,
+        "--reason", verdict.reason,
+        "--ttl-sec", str(SEED_RULE_HEALTH_TTL_SECONDS),
+        "--gate", "false",
+        "--terminal", "false",
+        # A decided verdict is this publisher's last word: pki-vm-mode.service
+        # succeeds and never runs again this boot, so without `final` the record
+        # would age into `stale` while being perfectly true (SUP-950).
+        "--final", "false" if undecided else "true",
+    ]
+    for name, value in verdict.conditions.items():
+        arguments += ["--bool", f"{name}={'true' if value else 'false'}"]
+
+    result = subprocess.run(arguments, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        log(
+            "WARN",
+            f"Could not publish the seed-rule health record: {publisher} exited "
+            f"{result.returncode}",
+        )
+
+
+def detect_self_assembly_state(
+    swarm_db: dict,
+    pki_authority: dict,
+    *,
+    now: datetime | None = None,
+    probe_peers=None,
+    quiet_since_path: Path | None = None,
+) -> str:
+    """The vm-mode decision for a self-assembling deployment (SUP-981/SUP-982).
 
     A node here knows its whole deployment up front - every peer, including
     itself - and no orchestrator will ever hand it a CA, so it discovers the
     trust anchor from its peers instead of being given one. The legacy fields
     cannot appear: see _LEGACY_PEER_FIELDS.
 
-    Returns `normal` for every node in this issue. SUP-982 adds the seed rule,
-    which is the only thing that can return `init` on this branch.
+    Nobody rewrites this config after the swarm exists either, so whether this
+    boot may create one is decided here, every time, by the seed rule
+    (SUP-982). `init` on this branch comes from nothing else.
+
+    `now`, `probe_peers` and `quiet_since_path` are the rule's three impure
+    inputs, injected so the whole D3 failure-mode table is reachable from a
+    unit test.
     """
     peers = read_string_list(swarm_db.get("peers"), "swarm_db.peers")
     if not peers:
@@ -579,15 +1026,72 @@ def detect_self_assembly_state(swarm_db: dict, pki_authority: dict) -> str:
             "cannot be combined with " + ", ".join(f"'{name}'" for name in conflicting)
         )
 
+    moment = now if now is not None else datetime.now(timezone.utc)
+    seed = read_optional_bool(swarm_db.get("seed"), "swarm_db.seed")
+    bootstrap_before = read_bootstrap_before(swarm_db, required=seed is True)
+    if bootstrap_before is not None:
+        window = bootstrap_before - moment
+        if window.total_seconds() > SEED_WINDOW_SANITY_WARNING_SECONDS:
+            log(
+                "WARN",
+                f"'swarm_db.bootstrap_before' is {format_rfc3339(bootstrap_before)}, "
+                f"{int(window.total_seconds() // 3600)}h away. The creation window is "
+                "meant to be hours wide; a window this long leaves this deployment "
+                "exposed to the clock-rollback fork for its whole life "
+                "(docs/09-self-assembly.md, D3)",
+            )
+
     log(
         "INFO",
         f"'pki_authority.caDiscovery: {CA_DISCOVERY_PEERS}' is set with {len(peers)} "
-        "peer(s): enrolling in 'normal' mode and discovering the CA from them",
+        f"peer(s); seed={seed if seed is not None else '<not declared>'}",
     )
-    return "normal"
+
+    # The same list CA discovery will be given, by construction: a seed that
+    # probed an address discovery never asks - or skipped one it does - would be
+    # deciding on evidence about a different set of nodes than the one it is
+    # about to join.
+    servers = self_assembly_peer_servers(swarm_db)
+    probe = probe_peers if probe_peers is not None else probe_peers_serving_ca
+    sentinel = quiet_since_path if quiet_since_path is not None else seed_quiet_since_path()
+
+    try:
+        verdict = seed_rule_verdict(
+            seed=seed,
+            bootstrap_before=bootstrap_before,
+            now=moment,
+            probe_serving=lambda: probe(servers),
+            quiet_since=read_quiet_since(sentinel),
+        )
+    except Exception:
+        # An attempt that could not observe the network observed nothing, so the
+        # streak restarts rather than being credited with the time it was blind
+        # for. Without this, a probe broken for ten minutes and then fixed would
+        # hand the seed a window in which exactly one round saw silence.
+        persist_quiet_since(sentinel, None)
+        raise
+
+    persist_quiet_since(sentinel, verdict.quiet_since)
+    publish_seed_rule_health(verdict)
+
+    # The addresses go on the console and in the journal, where only this guest
+    # can read them, and never into the health record: see
+    # publish_seed_rule_health.
+    detail = f" ({', '.join(verdict.serving)})" if verdict.serving else ""
+    log("INFO", f"Seed rule [{verdict.reason_class}]: {verdict.reason}{detail}")
+
+    if verdict.mode is None:
+        raise SeedRuleUndecided(verdict)
+    return verdict.mode
 
 
-def detect_swarm_pki_state(config_data: dict) -> str:
+def detect_swarm_pki_state(
+    config_data: dict,
+    *,
+    now: datetime | None = None,
+    probe_peers=None,
+    quiet_since_path: Path | None = None,
+) -> str:
     """Decide whether this boot creates a swarm or enrols into an existing one.
 
     `init` creates a new root CA, a new certificate chain and a new swarm key.
@@ -617,7 +1121,13 @@ def detect_swarm_pki_state(config_data: dict) -> str:
     # three lines (docs/09-self-assembly.md, D1 and D6).
     ca_discovery = read_ca_discovery(pki_authority)
     if ca_discovery is not None:
-        return detect_self_assembly_state(swarm_db, pki_authority)
+        return detect_self_assembly_state(
+            swarm_db,
+            pki_authority,
+            now=now,
+            probe_peers=probe_peers,
+            quiet_since_path=quiet_since_path,
+        )
 
     has_join_addresses = has_non_empty_value(
         swarm_db.get("join_addresses"),
@@ -763,6 +1273,27 @@ def build_discovery_sync_client_pki_authority(swarm_db: dict, pki_authority: dic
     because a self-entry makes every health record and every log line name an
     address that was never going to answer.
     """
+    rendered_pki_authority = {
+        key: value
+        for key, value in pki_authority.items()
+        # No pinned bundle on this path, by construction: detect_swarm_pki_state
+        # has already refused a config that carries both surfaces, so this only
+        # guards against rendering an empty-string caBundle the sync client
+        # would then have to interpret.
+        if key != "caBundle"
+    }
+    rendered_pki_authority["caDiscovery"] = CA_DISCOVERY_PEERS
+    rendered_pki_authority["servers"] = self_assembly_peer_servers(swarm_db)
+    return rendered_pki_authority
+
+
+def self_assembly_peer_servers(swarm_db: dict) -> list[str]:
+    """`swarm_db.peers` as PKI authority addresses, with this node dropped.
+
+    One derivation for the two things that need it: the servers the sync client
+    discovers a root from and enrols against (SUP-981), and the addresses the
+    seed rule probes for quiet (SUP-982). The two must not be able to drift.
+    """
     peers = read_string_list(swarm_db.get("peers"), "swarm_db.peers")
     own_address = swarm_db.get("advertise_addr")
     own_host = None
@@ -777,19 +1308,7 @@ def build_discovery_sync_client_pki_authority(swarm_db: dict, pki_authority: dic
             continue
         seen_hosts.add(host)
         servers.append(normalize_address_for_sync_server(peer, "swarm_db.peers"))
-
-    rendered_pki_authority = {
-        key: value
-        for key, value in pki_authority.items()
-        # No pinned bundle on this path, by construction: detect_swarm_pki_state
-        # has already refused a config that carries both surfaces, so this only
-        # guards against rendering an empty-string caBundle the sync client
-        # would then have to interpret.
-        if key != "caBundle"
-    }
-    rendered_pki_authority["caDiscovery"] = CA_DISCOVERY_PEERS
-    rendered_pki_authority["servers"] = servers
-    return rendered_pki_authority
+    return servers
 
 
 def build_sync_client_pki_authority(config_data: dict) -> dict:
@@ -868,6 +1387,17 @@ def run_get_vm_mode(config_path: Path, output_path: Path) -> int:
             log("WARN", f"Failed to refresh MAA endpoint: {error}")
 
         return 0
+    except SeedRuleUndecided as undecided:
+        # Nothing is written to `output_path`, so pki-cert-init and
+        # pki-authority-sync both stay condition-skipped and no half-made
+        # decision reaches them. pki-vm-mode.service retries this attempt in
+        # RestartSec=30; the quiet window completes across those attempts.
+        log(
+            "INFO",
+            f"vm-mode is not decided yet: {undecided.verdict.reason}. "
+            "pki-vm-mode.service retries this attempt",
+        )
+        return SEED_RULE_UNDECIDED_EXIT_CODE
     except Exception as error:
         log("ERROR", f"Failed to detect vm-mode from /sp/swarm/config.yaml: {error}")
         return 255

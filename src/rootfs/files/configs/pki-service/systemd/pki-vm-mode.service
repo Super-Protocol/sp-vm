@@ -20,6 +20,15 @@ RemainAfterExit=yes
 # turn an ordinary ordering race into a console block on every boot. The limit
 # below covers the whole start phase - the runner's 180s cap plus up to 10s of
 # SIGKILL grace, and ExecStartPost - which leaves ~50s of headroom.
+#
+# SUP-982: Restart=on-failure/RestartSec=30 below is also what waits out a
+# self-assembly seed's 10-minute quiet window. The helper exits 75 while the
+# window is still open, writes no mode, and accumulates the observed quiet
+# across attempts in /run/sp-seed-rule/quiet-since - so the wait costs this unit
+# no extra start-timeout budget and the ~20 probe rounds it takes are ~20
+# independent chances to see a peer that came back. Raising the timeout to fit
+# one long sleep instead would hand every node, self-assembling or not, a
+# 14-minute boot gate.
 TimeoutStartSec=240
 Restart=on-failure
 RestartSec=30

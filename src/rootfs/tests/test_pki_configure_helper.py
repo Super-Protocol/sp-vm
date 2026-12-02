@@ -19,11 +19,15 @@ Run with: python3 -m unittest discover -s src/rootfs/tests -p 'test_*.py'
 
 import copy
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2]
@@ -506,14 +510,12 @@ class SelfAssemblyGate(unittest.TestCase):
             "normal",
         )
 
-    def test_the_seed_rule_is_not_in_this_issue(self):
-        # SUP-982 is the only thing that may return init on this branch; until
-        # it lands, a declared seed still enrols.
+    def test_the_seed_rule_is_the_only_thing_that_can_init(self):
+        # Every config in this class leaves `swarm_db.seed` out, so condition 1
+        # of the seed rule refuses each of them before any probe runs. The rule
+        # itself is SeedRulePureFunction and the classes below it.
         self.assertEqual(
-            helper.detect_swarm_pki_state(
-                self_assembly_config(extra_swarm_db={"seed": True})
-            ),
-            "normal",
+            helper.detect_swarm_pki_state(self_assembly_config()), "normal"
         )
 
     def test_peers_are_required(self):
@@ -608,6 +610,623 @@ class SelfAssemblyGate(unittest.TestCase):
             "normal",
         )
 
+
+# --- SUP-982: the seed rule --------------------------------------------------
+
+SEED_NOW = datetime(2026, 12, 2, 15, 0, 0, tzinfo=timezone.utc)
+SEED_DEADLINE = "2026-12-02T17:00:00Z"
+QUIET = helper.SEED_QUIET_WINDOW_SECONDS
+
+
+def seed_config(*, seed=True, deadline=SEED_DEADLINE, **kwargs) -> dict:
+    extra = dict(kwargs.pop("extra_swarm_db", None) or {})
+    if seed is not None:
+        extra["seed"] = seed
+    if deadline is not None:
+        extra["bootstrap_before"] = deadline
+    return self_assembly_config(extra_swarm_db=extra, **kwargs)
+
+
+class SeedRulePureFunction(unittest.TestCase):
+    """One case per row of the ADR D3 failure-mode table.
+
+    The rule is a function of (`seed`, now vs. `bootstrap_before`, probe
+    results), which is what makes the whole table reachable here instead of
+    only on an Azure deployment - the same property `boot_guard_verdict` has on
+    the OpenStack side.
+    """
+
+    def verdict(
+        self,
+        *,
+        seed=True,
+        deadline=SEED_DEADLINE,
+        now=SEED_NOW,
+        serving=(),
+        quiet_since=None,
+    ) -> helper.SeedRuleVerdict:
+        self.probed = 0
+
+        def probe():
+            self.probed += 1
+            return list(serving)
+
+        return helper.seed_rule_verdict(
+            seed=seed,
+            bootstrap_before=(
+                None if deadline is None else helper.read_bootstrap_before(
+                    {"bootstrap_before": deadline}, required=True
+                )
+            ),
+            now=now,
+            probe_serving=probe,
+            quiet_since=quiet_since,
+        )
+
+    # --- row 1: normal creation ---
+
+    def test_normal_creation_waits_out_the_window_then_creates(self):
+        first = self.verdict()
+        self.assertIsNone(first.mode)
+        self.assertEqual(first.reason_class, helper.SEED_REASON_QUIET_WINDOW)
+        self.assertEqual(first.quiet_since, SEED_NOW)
+
+        midway = self.verdict(
+            now=SEED_NOW + timedelta(seconds=QUIET - 1), quiet_since=SEED_NOW
+        )
+        self.assertIsNone(midway.mode)
+        self.assertEqual(midway.quiet_since, SEED_NOW)
+
+        completed = self.verdict(
+            now=SEED_NOW + timedelta(seconds=QUIET), quiet_since=SEED_NOW
+        )
+        self.assertEqual(completed.mode, "init")
+        self.assertEqual(completed.reason_class, helper.SEED_REASON_MAY_CREATE)
+
+    # --- row 2: seed reboot, peers healthy ---
+
+    def test_seed_reboot_with_a_serving_peer_enrols(self):
+        # The whole of SUP-982: this is what promote_bootstrap_config achieves
+        # today by rewriting the config, achieved without rewriting anything.
+        verdict = self.verdict(serving=("10.0.0.5:9443",))
+        self.assertEqual(verdict.mode, "normal")
+        self.assertEqual(verdict.reason_class, helper.SEED_REASON_PEER_SERVES_CA)
+        self.assertEqual(verdict.serving, ("10.0.0.5:9443",))
+
+    def test_a_serving_peer_discards_a_streak_already_in_progress(self):
+        # A peer that comes back one probe before the window closes must reset
+        # it, not merely lose this round: a continuous window is the condition.
+        verdict = self.verdict(
+            now=SEED_NOW + timedelta(seconds=QUIET - 1),
+            quiet_since=SEED_NOW,
+            serving=("10.0.0.5:9443",),
+        )
+        self.assertEqual(verdict.mode, "normal")
+        self.assertIsNone(verdict.quiet_since)
+
+    # --- row 3: seed reboot, peers unreachable, inside the window ---
+
+    def test_seed_reboot_inside_the_window_with_no_peer_recreates(self):
+        # The accepted residual risk of the design (ADR D3, "Residual risks"):
+        # if those peers were alive and merely partitioned, this forks. It is
+        # mitigated by the window being hours wide, not engineered away.
+        verdict = self.verdict(
+            now=SEED_NOW + timedelta(seconds=QUIET), quiet_since=SEED_NOW
+        )
+        self.assertEqual(verdict.mode, "init")
+
+    # --- row 4: seed reboot after the window ---
+
+    def test_seed_reboot_after_the_window_enrols_and_never_probes(self):
+        verdict = self.verdict(now=datetime(2026, 12, 2, 17, 0, 1, tzinfo=timezone.utc))
+        self.assertEqual(verdict.mode, "normal")
+        self.assertEqual(verdict.reason_class, helper.SEED_REASON_WINDOW_CLOSED)
+        self.assertEqual(self.probed, 0)
+
+    def test_the_deadline_is_exclusive(self):
+        verdict = self.verdict(now=datetime(2026, 12, 2, 17, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(verdict.reason_class, helper.SEED_REASON_WINDOW_CLOSED)
+
+    # --- row 5: partition during creation ---
+
+    def test_a_worker_never_creates_a_swarm_and_never_probes(self):
+        # Condition 1 removes the race at creation time entirely: on the far
+        # side of a partition a worker sees no CA and still cannot init, so two
+        # nodes of one deployment can never both create a swarm.
+        for seed in (None, False):
+            with self.subTest(seed=seed):
+                verdict = self.verdict(seed=seed, deadline=None)
+                self.assertEqual(verdict.mode, "normal")
+                self.assertEqual(verdict.reason_class, helper.SEED_REASON_NOT_DECLARED)
+                self.assertEqual(self.probed, 0)
+
+    # --- rows 6 and 7: full-cluster restart ---
+
+    def test_a_full_restart_after_the_window_leaves_the_cluster_down(self):
+        # Identical to today (ADR 0.4): nobody holds the PKI material and
+        # nobody may create new material. Down, never forked.
+        now = datetime(2026, 12, 3, 9, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(self.verdict(now=now).reason_class, helper.SEED_REASON_WINDOW_CLOSED)
+        self.assertEqual(
+            self.verdict(seed=False, now=now).reason_class, helper.SEED_REASON_NOT_DECLARED
+        )
+
+    def test_a_full_restart_inside_the_window_rebuilds_an_empty_cluster(self):
+        # Sized so this can only happen within hours of the deployment, when
+        # there is nothing to lose.
+        verdict = self.verdict(
+            now=SEED_NOW + timedelta(seconds=QUIET), quiet_since=SEED_NOW
+        )
+        self.assertEqual(verdict.mode, "init")
+
+    # --- the inputs themselves ---
+
+    def test_the_probe_runs_only_once_the_first_two_conditions_pass(self):
+        self.verdict()
+        self.assertEqual(self.probed, 1)
+
+    def test_a_clock_that_went_backwards_restarts_the_streak(self):
+        verdict = self.verdict(
+            now=SEED_NOW - timedelta(seconds=60), quiet_since=SEED_NOW
+        )
+        self.assertIsNone(verdict.mode)
+        self.assertEqual(verdict.quiet_since, SEED_NOW - timedelta(seconds=60))
+
+    def test_a_declared_seed_without_a_deadline_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            helper.seed_rule_verdict(
+                seed=True,
+                bootstrap_before=None,
+                now=SEED_NOW,
+                probe_serving=lambda: [],
+                quiet_since=None,
+            )
+        self.assertIn("swarm_db.bootstrap_before", str(caught.exception))
+
+    def test_only_the_conditions_that_were_evaluated_are_reported(self):
+        self.assertEqual(
+            self.verdict(seed=False, deadline=None).conditions,
+            {"seed_declared": False},
+        )
+        self.assertEqual(
+            self.verdict(now=datetime(2026, 12, 2, 18, 0, tzinfo=timezone.utc)).conditions,
+            {"seed_declared": True, "creation_window_open": False},
+        )
+        self.assertEqual(
+            self.verdict(serving=("10.0.0.5:9443",)).conditions,
+            {
+                "seed_declared": True,
+                "creation_window_open": True,
+                "no_peer_serves_ca": False,
+            },
+        )
+
+    def test_no_reason_names_a_peer_address(self):
+        # :9180 serves these records over plain HTTP on a port opened with no
+        # source restriction, and pki-authority-sync.json already names the
+        # authorities. The addresses stay on the console.
+        verdict = self.verdict(serving=("10.0.0.5:9443", "10.0.0.6:9443"))
+        self.assertNotIn("10.0.0.", verdict.reason)
+        self.assertIn("2 peer(s)", verdict.reason)
+
+
+class SeedRuleInTheModeDecision(unittest.TestCase):
+    """The rule as `detect_swarm_pki_state` reaches it, sentinel and all."""
+
+    def setUp(self):
+        self.sentinel = Path(tempfile.mkdtemp()) / "quiet-since"
+        self.addCleanup(lambda: shutil.rmtree(self.sentinel.parent, ignore_errors=True))
+        self.probed = []
+
+    def detect(self, data, *, now=SEED_NOW, serving=()):
+        def probe(servers):
+            self.probed.append(list(servers))
+            return [server for server in servers if server in serving]
+
+        return helper.detect_swarm_pki_state(
+            data, now=now, probe_peers=probe, quiet_since_path=self.sentinel
+        )
+
+    def test_a_worker_enrols_without_touching_the_network(self):
+        self.assertEqual(self.detect(seed_config(seed=False)), "normal")
+        self.assertEqual(self.probed, [])
+        self.assertFalse(self.sentinel.exists())
+
+    def test_an_undeclared_seed_enrols(self):
+        self.assertEqual(self.detect(seed_config(seed=None)), "normal")
+
+    def test_the_window_accumulates_across_attempts(self):
+        data = seed_config()
+        for offset in (0, 30, 60):
+            with self.subTest(offset=offset):
+                with self.assertRaises(helper.SeedRuleUndecided):
+                    self.detect(data, now=SEED_NOW + timedelta(seconds=offset))
+                self.assertEqual(
+                    helper.read_quiet_since(self.sentinel), SEED_NOW
+                )
+        self.assertEqual(
+            self.detect(data, now=SEED_NOW + timedelta(seconds=QUIET)), "init"
+        )
+
+    def test_a_peer_answering_mid_window_clears_the_sentinel(self):
+        data = seed_config()
+        with self.assertRaises(helper.SeedRuleUndecided):
+            self.detect(data)
+        self.assertTrue(self.sentinel.exists())
+        self.assertEqual(
+            self.detect(
+                data,
+                now=SEED_NOW + timedelta(seconds=60),
+                serving=("10.0.0.5:9443",),
+            ),
+            "normal",
+        )
+        self.assertFalse(self.sentinel.exists())
+
+    def test_the_probed_addresses_are_the_ones_discovery_is_given(self):
+        data = seed_config(advertise="10.0.0.4:7946")
+        with self.assertRaises(helper.SeedRuleUndecided):
+            self.detect(data)
+        self.assertEqual(self.probed, [["10.0.0.5:9443", "10.0.0.6:9443"]])
+        self.assertEqual(
+            self.probed[0],
+            helper.build_sync_client_pki_authority(data)["pki_authority"]["servers"],
+        )
+
+    def test_a_seed_without_a_deadline_is_a_config_error(self):
+        with self.assertRaises(ValueError) as caught:
+            self.detect(seed_config(deadline=None))
+        self.assertIn("swarm_db.bootstrap_before", str(caught.exception))
+
+    def test_a_worker_without_a_deadline_is_fine(self):
+        self.assertEqual(self.detect(seed_config(seed=False, deadline=None)), "normal")
+
+    def test_seed_must_be_a_boolean(self):
+        for value in ("true", 1, []):
+            with self.subTest(seed=value):
+                with self.assertRaises(ValueError) as caught:
+                    self.detect(seed_config(seed=value))
+                self.assertIn("swarm_db.seed", str(caught.exception))
+
+    def test_an_unusable_sentinel_restarts_the_window(self):
+        data = seed_config()
+        for content in ("", "   ", "not-a-number", "12 34"):
+            with self.subTest(content=content):
+                self.sentinel.write_text(content, encoding="utf-8")
+                with self.assertRaises(helper.SeedRuleUndecided):
+                    self.detect(data)
+                self.assertEqual(helper.read_quiet_since(self.sentinel), SEED_NOW)
+
+    def test_an_init_verdict_keeps_the_sentinel_so_a_rerun_agrees(self):
+        data = seed_config()
+        self.sentinel.write_text(
+            f"{int((SEED_NOW - timedelta(seconds=QUIET)).timestamp())}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.detect(data), "init")
+        self.assertEqual(self.detect(data), "init")
+
+    def test_a_probe_that_could_not_run_is_not_silence(self):
+        def broken(_servers):
+            raise OSError("no curl here")
+
+        with self.assertRaises(OSError):
+            helper.detect_swarm_pki_state(
+                seed_config(),
+                now=SEED_NOW,
+                probe_peers=broken,
+                quiet_since_path=self.sentinel,
+            )
+
+    def test_a_blind_attempt_restarts_the_window(self):
+        data = seed_config()
+        with self.assertRaises(helper.SeedRuleUndecided):
+            self.detect(data)
+        self.assertEqual(helper.read_quiet_since(self.sentinel), SEED_NOW)
+
+        def broken(_servers):
+            raise OSError("no curl here")
+
+        with self.assertRaises(OSError):
+            helper.detect_swarm_pki_state(
+                data,
+                now=SEED_NOW + timedelta(seconds=30),
+                probe_peers=broken,
+                quiet_since_path=self.sentinel,
+            )
+        self.assertIsNone(helper.read_quiet_since(self.sentinel))
+
+        # ... so the window that was already running is not credited with the
+        # ten minutes nothing was watching.
+        with self.assertRaises(helper.SeedRuleUndecided):
+            self.detect(data, now=SEED_NOW + timedelta(seconds=QUIET + 60))
+
+
+class SeedRuleBootstrapBefore(unittest.TestCase):
+    def read(self, value, *, required=True):
+        return helper.read_bootstrap_before({"bootstrap_before": value}, required=required)
+
+    def test_a_quoted_rfc3339_string(self):
+        self.assertEqual(self.read("2026-12-02T17:00:00Z"), SEED_NOW + timedelta(hours=2))
+
+    def test_an_offset_is_normalised_to_utc(self):
+        self.assertEqual(self.read("2026-12-02T20:00:00+03:00"), SEED_NOW + timedelta(hours=2))
+
+    def test_surrounding_whitespace_is_tolerated(self):
+        self.assertEqual(self.read("  2026-12-02T17:00:00Z "), SEED_NOW + timedelta(hours=2))
+
+    def test_an_unquoted_scalar_arrives_as_a_datetime(self):
+        # PyYAML parses an unquoted RFC 3339 scalar itself, converts it to UTC
+        # and drops the tzinfo. Read as UTC, which is what it means by it.
+        parsed = yaml.safe_load("bootstrap_before: 2026-12-02T20:00:00+03:00\n")
+        self.assertIsInstance(parsed["bootstrap_before"], datetime)
+        self.assertEqual(
+            helper.read_bootstrap_before(parsed, required=True),
+            SEED_NOW + timedelta(hours=2),
+        )
+
+    def test_absent_is_none_when_not_required(self):
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                self.assertIsNone(self.read(value, required=False))
+
+    def test_absent_is_an_error_when_required(self):
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.read(value)
+
+    def test_a_date_without_a_time_is_rejected(self):
+        parsed = yaml.safe_load("bootstrap_before: 2026-12-02\n")
+        with self.assertRaises(ValueError) as caught:
+            helper.read_bootstrap_before(parsed, required=True)
+        self.assertIn("must name an instant", str(caught.exception))
+
+    def test_a_non_timestamp_is_rejected(self):
+        for value in ("tomorrow", "2026-13-02T00:00:00Z", True, 1764694800, ["now"]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as caught:
+                    self.read(value)
+                self.assertIn("swarm_db.bootstrap_before", str(caught.exception))
+
+
+class SeedRulePeerProbe(unittest.TestCase):
+    """The sensor behind condition 3, against a stub curl.
+
+    Worth its own test because both ways of getting it wrong are silent: a
+    probe that always answers "no" lets a seed fork a live cluster, and one that
+    always answers "yes" means no cluster is ever created.
+    """
+
+    def fake_curl(self, script: str) -> Path:
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(directory, ignore_errors=True))
+        path = directory / "curl"
+        path.write_text(f"#!/bin/bash\n{script}\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def probe(self, script, server="10.0.0.5:9443"):
+        curl = self.fake_curl(script)
+        with unittest.mock.patch.dict(os.environ, {"SP_CURL": str(curl)}):
+            return helper.probe_peer_serves_ca(server)
+
+    def test_a_pem_body_is_a_serving_peer(self):
+        self.assertTrue(self.probe(f'echo "{CA.strip()}"'))
+
+    def test_a_refused_connection_is_silence(self):
+        self.assertFalse(self.probe("exit 7"))
+
+    def test_an_answer_without_a_certificate_is_not_a_root(self):
+        self.assertFalse(self.probe('echo "{\\"error\\":\\"not ready\\"}"'))
+
+    def test_the_request_is_the_one_ca_discovery_makes(self):
+        log_file = Path(tempfile.mkdtemp()) / "argv"
+        self.addCleanup(lambda: shutil.rmtree(log_file.parent, ignore_errors=True))
+        self.probe(f'printf "%s\\n" "$@" > {log_file}; exit 7')
+        argv = log_file.read_text(encoding="utf-8").split("\n")
+        self.assertIn("https://10.0.0.5:9443/api/v1/pki/certs/ca", argv)
+        self.assertIn("--insecure", argv)
+        self.assertIn("--fail", argv)
+
+    def test_results_keep_the_order_of_the_peer_list(self):
+        curl = self.fake_curl(
+            f'case "${{*}}" in *10.0.0.6*|*10.0.0.4*) echo "{CA.strip()}";; *) exit 7;; esac'
+        )
+        with unittest.mock.patch.dict(os.environ, {"SP_CURL": str(curl)}):
+            self.assertEqual(
+                helper.probe_peers_serving_ca(
+                    ["10.0.0.4:9443", "10.0.0.5:9443", "10.0.0.6:9443"]
+                ),
+                ["10.0.0.4:9443", "10.0.0.6:9443"],
+            )
+
+    def test_an_empty_peer_list_is_silence(self):
+        self.assertEqual(helper.probe_peers_serving_ca([]), [])
+
+    def test_a_missing_curl_is_not_silence(self):
+        with unittest.mock.patch.dict(os.environ, {"SP_CURL": "/nonexistent/curl"}):
+            with self.assertRaises(RuntimeError) as caught:
+                helper.probe_peers_serving_ca(["10.0.0.5:9443"])
+        self.assertIn("never happened as silence", str(caught.exception))
+
+
+class SeedRuleHealthRecord(unittest.TestCase):
+    """The record an operator reads when a cluster does not assemble.
+
+    Published through the real sp-health-publish, so the record has to satisfy
+    its validation rather than this test's idea of it.
+    """
+
+    PUBLISHER = SRC / "rootfs/files/configs/usr/local/bin/sp-health-publish"
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.directory, ignore_errors=True))
+        # /run/sp-health holds records only: the sentinel is scratch state and
+        # lives in the publisher's own directory, here as on a real node.
+        self.state_dir = self.directory / "sp-health"
+        self.state_dir.mkdir()
+        self.sentinel = self.directory / "quiet-since"
+
+    def record(self, data, *, now=SEED_NOW, serving=()):
+        environment = {
+            "SP_HEALTH_PUBLISH": str(self.PUBLISHER),
+            "SP_HEALTH_STATE_DIR": str(self.state_dir),
+        }
+        with unittest.mock.patch.dict(os.environ, environment):
+            try:
+                mode = helper.detect_swarm_pki_state(
+                    data,
+                    now=now,
+                    probe_peers=lambda servers: list(serving),
+                    quiet_since_path=self.sentinel,
+                )
+            except helper.SeedRuleUndecided:
+                mode = None
+        path = self.state_dir / f"{helper.SEED_RULE_RECORD}.json"
+        return mode, json.loads(path.read_text(encoding="utf-8"))
+
+    def test_the_quiet_window_is_an_attempt_in_progress(self):
+        mode, record = self.record(seed_config())
+        self.assertIsNone(mode)
+        self.assertEqual(record["state"], "attempting")
+        self.assertEqual(record["reason_class"], helper.SEED_REASON_QUIET_WINDOW)
+        self.assertFalse(record["final"])
+        self.assertFalse(record["terminal"])
+        # The gate for this unit is pki-vm-mode.json, written by
+        # sp-boot-attempt. A second gate record would be counted twice.
+        self.assertFalse(record["gate"])
+        self.assertEqual(record["unit"], "pki-vm-mode.service")
+        self.assertEqual(record["ttl_sec"], helper.SEED_RULE_HEALTH_TTL_SECONDS)
+
+    def test_a_decided_verdict_is_this_publisher_s_last_word(self):
+        mode, record = self.record(seed_config(seed=False))
+        self.assertEqual(mode, "normal")
+        self.assertEqual(record["state"], "ok")
+        self.assertTrue(record["final"])
+        self.assertEqual(record["reason_class"], helper.SEED_REASON_NOT_DECLARED)
+        self.assertEqual(record["seed_declared"], False)
+        self.assertNotIn("creation_window_open", record)
+
+    def test_every_refusal_publishes_its_own_class(self):
+        for name, kwargs, expected in (
+            ("seed not declared", {"seed": False}, helper.SEED_REASON_NOT_DECLARED),
+            (
+                "window closed",
+                {"deadline": "2026-12-02T14:00:00Z"},
+                helper.SEED_REASON_WINDOW_CLOSED,
+            ),
+        ):
+            with self.subTest(refusal=name):
+                mode, record = self.record(seed_config(**kwargs))
+                self.assertEqual(mode, "normal")
+                self.assertEqual(record["reason_class"], expected)
+
+    def test_a_serving_peer_is_published_as_a_refusal_without_its_address(self):
+        mode, record = self.record(seed_config(), serving=("10.0.0.5:9443",))
+        self.assertEqual(mode, "normal")
+        self.assertEqual(record["reason_class"], helper.SEED_REASON_PEER_SERVES_CA)
+        self.assertEqual(record["no_peer_serves_ca"], False)
+        self.assertNotIn("10.0.0.", record["reason"])
+
+    def test_creating_the_swarm_is_published_too(self):
+        self.sentinel.write_text(
+            f"{int((SEED_NOW - timedelta(seconds=QUIET)).timestamp())}\n",
+            encoding="utf-8",
+        )
+        mode, record = self.record(seed_config())
+        self.assertEqual(mode, "init")
+        self.assertEqual(record["reason_class"], helper.SEED_REASON_MAY_CREATE)
+        self.assertEqual(record["state"], "ok")
+        self.assertTrue(record["final"])
+
+    def test_the_legacy_path_publishes_nothing(self):
+        # D6: a config without the gate must behave exactly as before, and that
+        # includes writing no record a reader did not have yesterday.
+        environment = {
+            "SP_HEALTH_PUBLISH": str(self.PUBLISHER),
+            "SP_HEALTH_STATE_DIR": str(self.state_dir),
+        }
+        with unittest.mock.patch.dict(os.environ, environment):
+            self.assertEqual(helper.detect_swarm_pki_state(config(bootstrap=True)), "init")
+            self.assertEqual(
+                helper.detect_swarm_pki_state(config(**FULL_PEER_INFO)), "normal"
+            )
+        self.assertEqual(list(self.state_dir.iterdir()), [])
+
+
+class SeedRuleGetVmMode(unittest.TestCase):
+    """`get-vm-mode` end to end, as pki-vm-mode.service runs it.
+
+    What this adds over the unit tests above is the thing the units cannot
+    show: an undecided window writes NO mode file and exits non-zero, so
+    pki-cert-init and pki-authority-sync both stay condition-skipped and
+    systemd's existing retry loop owns the wait.
+    """
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.directory, ignore_errors=True))
+        self.config_path = self.directory / "config.yaml"
+        self.output_path = self.directory / "swarm-vm-mode"
+        self.sentinel = self.directory / "quiet-since"
+
+    def run_helper(self, data, *, curl_script="exit 7"):
+        self.config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        curl = self.directory / "curl"
+        curl.write_text(f"#!/bin/bash\n{curl_script}\n", encoding="utf-8")
+        curl.chmod(0o755)
+        return subprocess.run(
+            [
+                sys.executable, str(HELPER), "get-vm-mode",
+                "--config", str(self.config_path),
+                "--output", str(self.output_path),
+            ],
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "SP_CURL": str(curl),
+                "SP_SEED_QUIET_SINCE_FILE": str(self.sentinel),
+                "SP_HEALTH_PUBLISH": "/nonexistent/sp-health-publish",
+            },
+        )
+
+    def test_an_open_quiet_window_writes_no_mode_and_asks_for_a_retry(self):
+        result = self.run_helper(seed_config(deadline="2099-01-01T00:00:00Z"))
+        self.assertEqual(result.returncode, helper.SEED_RULE_UNDECIDED_EXIT_CODE)
+        self.assertFalse(self.output_path.exists())
+        self.assertIn("not decided yet", result.stderr)
+        self.assertTrue(self.sentinel.exists())
+
+    def test_a_completed_quiet_window_creates_the_swarm(self):
+        self.sentinel.parent.mkdir(parents=True, exist_ok=True)
+        self.sentinel.write_text(
+            f"{int(datetime.now(timezone.utc).timestamp()) - QUIET - 1}\n",
+            encoding="utf-8",
+        )
+        result = self.run_helper(seed_config(deadline="2099-01-01T00:00:00Z"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output_path.read_text(encoding="utf-8"), "init\n")
+
+    def test_a_peer_serving_a_ca_makes_the_seed_enrol(self):
+        result = self.run_helper(
+            seed_config(deadline="2099-01-01T00:00:00Z"),
+            curl_script=f'echo "{CA.strip()}"',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output_path.read_text(encoding="utf-8"), "normal\n")
+
+    def test_a_worker_enrols_immediately(self):
+        result = self.run_helper(seed_config(seed=False))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output_path.read_text(encoding="utf-8"), "normal\n")
+
+    def test_a_malformed_deadline_is_an_error_and_not_a_retry(self):
+        result = self.run_helper(seed_config(deadline="whenever"))
+        self.assertEqual(result.returncode, 255)
+        self.assertFalse(self.output_path.exists())
 
 class SelfAssemblySyncClientConfig(unittest.TestCase):
     def rendered(self, **kwargs) -> dict:
