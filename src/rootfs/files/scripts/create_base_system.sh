@@ -8,9 +8,12 @@ set -euo pipefail;
 # OUTPUTDIR
 # UBUNTU_SNAPSHOT_ID
 # SOURCE_DATE_EPOCH
+# public, optional
+# APT_MIRROR — base URL whose <mirror>/<UBUNTU_SNAPSHOT_ID>/ tree matches
+# snapshot.ubuntu.com. Empty keeps the official snapshot service.
 
 # private
-BUILDROOT="/buildroot";
+BUILDROOT="${BUILDROOT:-/buildroot}";
 TARGET_ARCH="amd64";
 
 BASE_PACKAGES="init,openssh-server,netplan.io,curl,htop,open-iscsi,cryptsetup,ca-certificates,gnupg2,kmod,gcc-13,build-essential,chrony,iptables,dbus,cryptsetup-bin,e2fsprogs,gettext,wireguard"
@@ -37,9 +40,16 @@ function validate_reproducibility_inputs() {
     fi
 }
 
-function configure_snapshot_sources() {
-    log_info "configuring Ubuntu snapshot $UBUNTU_SNAPSHOT_ID";
+function normalize_apt_mirror() {
+    local mirror="${1%/}";
+    if [[ ! "$mirror" =~ ^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._:/-]+)?$ ]]; then
+        log_fail "APT_MIRROR must be an http(s) base URL";
+        return 1;
+    fi
+    printf '%s\n' "$mirror";
+}
 
+function write_canonical_apt_sources() {
     rm -f "${OUTPUTDIR}/etc/apt/sources.list.d/ubuntu.sources";
     cat > "${OUTPUTDIR}/etc/apt/sources.list" <<EOF
 deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main universe
@@ -53,6 +63,46 @@ APT::Get::Always-Include-Phased-Updates "true";
 Acquire::Languages "none";
 Acquire::Retries "12";
 EOF
+}
+
+function write_mirror_apt_sources() {
+    local mirror="$1";
+    local snapshot_root="${mirror}/${UBUNTU_SNAPSHOT_ID}";
+    rm -f "${OUTPUTDIR}/etc/apt/sources.list.d/ubuntu.sources";
+    cat > "${OUTPUTDIR}/etc/apt/sources.list" <<EOF
+deb ${snapshot_root} ${VERSION_CODENAME} main universe
+deb ${snapshot_root} ${VERSION_CODENAME}-updates main universe
+deb ${snapshot_root} ${VERSION_CODENAME}-security main universe
+EOF
+
+    # Leave APT::Snapshot unset: it rewrites only the official Ubuntu hosts,
+    # which would send a later apt-get back to snapshot.ubuntu.com.
+    cat > "${OUTPUTDIR}/etc/apt/apt.conf.d/50snapshot" <<EOF
+APT::Get::Always-Include-Phased-Updates "true";
+Acquire::Languages "none";
+Acquire::Retries "12";
+EOF
+}
+
+function configure_snapshot_sources() {
+    if [[ -n "${APT_MIRROR:-}" ]]; then
+        local mirror;
+        mirror="$(normalize_apt_mirror "$APT_MIRROR")" || return 1;
+        log_info "configuring apt mirror ${mirror} at snapshot ${UBUNTU_SNAPSHOT_ID}";
+        write_mirror_apt_sources "$mirror";
+        return 0;
+    fi
+
+    log_info "configuring Ubuntu snapshot $UBUNTU_SNAPSHOT_ID";
+    write_canonical_apt_sources;
+}
+
+function restore_official_apt_sources_if_mirrored() {
+    if [[ -z "${APT_MIRROR:-}" ]]; then
+        return 0;
+    fi
+    log_info "restoring official apt sources pinned to Ubuntu snapshot ${UBUNTU_SNAPSHOT_ID}";
+    write_canonical_apt_sources;
 }
 
 function apply_snapshot_updates() {
@@ -134,21 +184,54 @@ EOF
         "${OUTPUTDIR}/etc/resolv.conf";
 }
 
+function debootstrap_base_system() {
+    local mirror="$1";
+    debootstrap \
+        "--arch=$TARGET_ARCH" \
+        --variant=minbase \
+        "--include=$BASE_PACKAGES" \
+        --components=main,universe \
+        "$VERSION_CODENAME" \
+        "$OUTPUTDIR" \
+        "$mirror";
+}
+
 function create_base_system() {
     log_info "creating base system";
     local snapshot_mirror="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/";
     local archive_mirror="http://archive.ubuntu.com/ubuntu/";
     local attempt;
     local bootstrapped=0;
+    if [[ -n "${APT_MIRROR:-}" ]]; then
+        local mirror_base;
+        mirror_base="$(normalize_apt_mirror "$APT_MIRROR")" || return 1;
+        snapshot_mirror="${mirror_base}/${UBUNTU_SNAPSHOT_ID}/";
+        for attempt in 1 2 3 4; do
+            if debootstrap_base_system "$snapshot_mirror"; then
+                bootstrapped=1;
+                break;
+            fi
+            if [[ -f "${OUTPUTDIR}/debootstrap/debootstrap.log" ]]; then
+                tail -n 100 "${OUTPUTDIR}/debootstrap/debootstrap.log" >&2;
+            fi
+            if [[ "$attempt" -lt 4 ]]; then
+                log_info "debootstrap from apt mirror failed (attempt ${attempt}), retrying in 15s";
+                rm -rf "$OUTPUTDIR";
+                mkdir -p "$OUTPUTDIR";
+                sleep 15;
+            fi
+        done
+        if [[ "$bootstrapped" -ne 1 ]]; then
+            log_fail "failed to create base system from apt mirror ${mirror_base}";
+            return 1;
+        fi
+        configure_snapshot_sources;
+        apply_snapshot_updates;
+        sanitize_generated_state;
+        return 0;
+    fi
     for attempt in 1 2 3 4; do
-        if debootstrap \
-            "--arch=$TARGET_ARCH" \
-            --variant=minbase \
-            "--include=$BASE_PACKAGES" \
-            --components=main,universe \
-            "$VERSION_CODENAME" \
-            "$OUTPUTDIR" \
-            "$snapshot_mirror"; then
+        if debootstrap_base_system "$snapshot_mirror"; then
             bootstrapped=1;
             break;
         fi
@@ -166,14 +249,7 @@ function create_base_system() {
         log_info "snapshot mirror failed, retrying debootstrap from archive.ubuntu.com";
         rm -rf "$OUTPUTDIR";
         mkdir -p "$OUTPUTDIR";
-        if ! debootstrap \
-            "--arch=$TARGET_ARCH" \
-            --variant=minbase \
-            "--include=$BASE_PACKAGES" \
-            --components=main,universe \
-            "$VERSION_CODENAME" \
-            "$OUTPUTDIR" \
-            "$archive_mirror"; then
+        if ! debootstrap_base_system "$archive_mirror"; then
             if [[ -f "${OUTPUTDIR}/debootstrap/debootstrap.log" ]]; then
                 tail -n 100 "${OUTPUTDIR}/debootstrap/debootstrap.log" >&2;
             fi
@@ -187,5 +263,7 @@ function create_base_system() {
     sanitize_generated_state;
 }
 
-validate_reproducibility_inputs;
-create_base_system;
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    validate_reproducibility_inputs;
+    create_base_system;
+fi
