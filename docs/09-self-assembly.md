@@ -120,7 +120,7 @@ the full-restart hazard of §0.4. Both facts shape D3.
 | D1 | Config surface | One opt-in gate, `pki_authority.caDiscovery: peers`, read before anything else; today's branches untouched and unreachable when the gate is absent. |
 | D2 | CA discovery | Joiner fetches the root from its listed peers and verifies it with the existing root checks plus a **new** `networkID` extension in the root. Disagreeing peers → refuse, never pick. |
 | D3 | Seed rule | Permit-and-quiet: one declared seed may `init` only while a template-set deadline has not passed *and* no listed peer has served a CA for a quiet window. Quorum rejected. |
-| D4 | Private credentials | Publish the four runtime artifacts (two binaries, two image families) or bake them; `powerdns_*`, the ACME EAB and the marketplace OAuth fragment all become *absent* rather than public. |
+| D4 | Private credentials | **Bake** all six private runtime artifacts into the image, each pinned to an exact version by digest. Nothing is published and no repository or package changes visibility. `powerdns_*`, the ACME EAB and the Marketplace OAuth fragment become *absent*; `tags.*` and `github.token` stay as optional overrides for operator configs. |
 | D5 | Domain and TLS | First release: customer-supplied domain, customer's own DNS, Let's Encrypt without EAB. The registration service is a later option. |
 | D6 | Compatibility | `cluster.sh`, OpenStack, GCP and bare metal unchanged by construction (the gate is absent in all of their configs); proven by a table test plus a `cluster.sh up` on the release. |
 | D7 | *(addendum)* Config delivery | Once the config holds no secret, deliver it inline in Azure `userData` and drop the per-VM storage account. |
@@ -291,8 +291,11 @@ must not be trivial. Hence:
 > **The template must generate `networkID` per deployment** (Bicep
 > `newGuid()`), never default it and never invite the customer to type one. A
 > shared default such as `swarm` would make every one-click deployment in the
-> world mutually confusable. This is a requirement on SUP-984, not a
-> nice-to-have.
+> world mutually confusable. **Generate it once**, expose it as a deployment
+> output, and take it back as an explicit parameter on any later deployment of
+> the same cluster — `newGuid()` returns a new value on every run, so a
+> redeploy that re-mints it strands every node that reboots afterwards (D3,
+> "Known limits"). This is a requirement on SUP-984, not a nice-to-have.
 
 Note that an existing protection already limits the damage: an authority
 refuses to sign a challenge whose `networkID` differs from its own
@@ -377,6 +380,7 @@ failure is published to `/run/sp-health/` with its own `reason_class`:
 | Full-cluster restart, after the window | Every node resolves `normal`, nobody has the PKI material, cluster stays down. **Identical to today (§0.4).** |
 | Full-cluster restart, inside the window | Seed re-creates an empty swarm; workers join it; SwarmDB is empty. The window is sized so that this can only happen within hours of the deployment, when there is nothing to lose. |
 | Seed VM never comes up | Cluster never forms. Same single point of failure as today's bootstrap node. |
+| **The customer re-runs the same deployment over a live cluster** | Two distinct breakages, both from Bicep template functions that return a *new* value on every run. `newGuid()` gives the deployment a different `networkID`, so a node that reboots onto the rewritten config can no longer enrol — its challenge is refused by its own authority (`tee-pki/packages/pki-authority-service/src/api/pki/pkiApiService.ts:94-98`) and, with D2 step 4, its discovered root is refused too. `utcNow()` gives a fresh `bootstrap_before`, which **re-opens the creation window on a cluster that already exists** — so the next seed reboot that cannot reach a peer forks it. See the SUP-984 requirement below. |
 
 ### Why a fork is unrecoverable here, and why that sets the bar
 
@@ -411,8 +415,12 @@ is judged on whether it can produce two roots, not on how fast it converges.
   identity and no permission: condition 2 is a field in a config whose
   integrity is already covered (its SHA-256 is in `userData`,
   `src/rootfs/files/configs/usr/local/bin/provider-config.sh:86-92`). The guest
-  needs only roughly-correct wall-clock time, which the host supplies and which
-  is not part of the confidentiality boundary.
+  needs only roughly-correct wall-clock time — which the host supplies and
+  which nothing in the TEE attests, so condition 2 guards against accident and
+  not against a hostile host. That limit is stated in full under "Residual
+  risks accepted with this decision" below; it is not a reason to prefer a
+  clearable marker, because every clearable marker on Azure is equally under
+  the control of whoever controls the subscription.
 - **(c) quorum — "seed inits only if a majority of listed peers answer and
   report *no swarm*".** Rejected on two grounds. First, it does not solve the
   problem it looks like it solves: after a full-cluster restart every node
@@ -429,12 +437,53 @@ is judged on whether it can produce two roots, not on how fast it converges.
   in parallel is N chances to fork, which is the exact thing sequential
   creation exists to prevent.
 
-### Known limit to write down for SUP-984 and the Marketplace copy
+### Residual risks accepted with this decision
+
+**The guard depends on the clock, and the host owns the clock.** Condition 2
+compares wall-clock time against `bootstrap_before`, and on a confidential VM
+the time comes from the host (NTP or the hypervisor); nothing in the TEE
+attests it. A malicious host can therefore roll a seed node's clock back to
+inside the creation window *and* cut that node off from its peers, which is
+exactly the combination that makes the seed create a second, empty swarm. The
+cluster forks: its integrity and availability are hit.
+
+This is accepted. **Confidentiality is not affected** — the fork is a new,
+empty swarm with its own root and swarm key, it holds none of the original
+cluster's data, and the original nodes' memory and state disks stay sealed
+against the host throughout. And the host can already deny the cluster's
+availability outright by simply not booting the VMs, so an attacker with that
+much control gains a different-shaped outcome rather than a new capability.
+What it does mean is that condition 2 is a guard against *accident* — a
+reboot, a service-healing event, a redeploy — and not a defence against a
+hostile host. The ADR makes no stronger claim for it, and neither should the
+Marketplace copy.
+
+No alternative removes this. A monotonic or attested time source would have to
+come from outside the VM, which means a network dependency on Super Protocol
+on every boot — the thing this whole stage exists to remove (D5) — and the
+host can block that too.
+
+**The partition-inside-the-window case** (row 3 of the table above) has no
+mitigation beyond keeping the window to hours. It is the price of having a
+rule that can create a cluster at all without an external orchestrator.
+
+### Known limits to write down for SUP-984 and the Marketplace copy
 
 A self-assembled cluster, like every cluster today, does not survive the loss
 of all its nodes at once. This must be stated in the template documentation,
 and the template should default to nodes in separate availability zones so that
 a single zone outage cannot take them all.
+
+**A redeployment is not idempotent unless the template makes it so.**
+`newGuid()` and `utcNow()` are evaluated afresh on every deployment, so a
+customer who re-runs the template over a live cluster silently rewrites its
+identity and re-opens its creation window (see the table above). SUP-984 must
+therefore: generate `networkID` and `bootstrap_before` only when they are not
+supplied, expose both as ARM **outputs** of the first deployment, and declare
+both as explicit template **parameters** that any later deployment of the same
+cluster is required to pass back in. A redeploy with the original values is
+then a no-op on both fields; a redeploy without them must fail the parameter
+check rather than quietly mint new ones.
 
 ---
 
@@ -463,7 +512,7 @@ other mentions of hauler in the tree are commented-out lines in
 `src/rootfs/files/configs/etc/super/var/lib/rancher/rke2/server/manifests/k8s.yaml:97`
 and `:103`. It is also a list of upstream **Rancher/RKE2** images, not of
 Super Protocol components, so even if it were wired up it would not carry any
-of the four artifacts below. SUP-983 must treat "bake the components into the
+of the six artifacts below. SUP-983 must treat "bake the components into the
 image" as new work.
 
 ### What the guest actually downloads at start
@@ -472,43 +521,52 @@ image" as new work.
 |---|---|---|---|
 | `swarm-db` binary | release asset of `Super-Protocol/swarm-db` | no (`internal`) | **no** — `swarm-db.service:7` is `ConditionPathExists` on the binary and silently skips the unit when it is missing; the "built-in swarm-db binary" in `swarm-init.sh:89` and `sp/swarm/config.yaml:5` does not exist in the image |
 | `swarm-host-agent` binary + `host-agent.yaml` | release asset of `Super-Protocol/swarm-cloud` | no (`internal`) | no — `src/Dockerfile:369-370` ships a placeholder unit only, and `swarm-init.sh:218-219` makes `tags.host_agent` a hard requirement |
-| `provision-plugin-sdk` | release asset of `Super-Protocol/swarm-cloud` | no (`internal`) | no |
+| `provision-plugin-sdk` | release asset of `Super-Protocol/swarm-cloud` | no (`internal`) | **no** — nothing in the build installs it (not in `python/requirements.lock`, no `pip install` in any Dockerfile) and it is not on PyPI, so the "built-in provision-plugin-sdk" in `swarm-init.sh:104` does not exist either. **Mandatory**: every provision plugin imports it (`swarm-cloud/services/openresty/main.py:17`, `services/dns-manager/main.py:22`) |
 | `swarm-node`, `swarm-gatekeeper`, `pki-authority` container images | `ghcr.io/super-protocol/swarm-cloud/*` | **no** — anonymous pull returns 403 | no |
 | swarm-services bundles | `super-protocol.github.io/swarm-cloud-services` | **yes** (public repo, GitHub Pages) | no, and none needed |
 | `pki-cert-generator`, `pki-sync-client`, `pki-vm-measurements` | public npm registry | **yes** | **yes** — `src/Dockerfile:444-449`, `npm/pki-components/package.json` |
 | kernel, OVMF, swarm-db schema | public releases of `sp-vm` / `swarm-cloud` | yes | yes — `src/Dockerfile:46-102` |
 
 So `github.token` is not merely convenient today; **no config can form a
-cluster without it**, because the two mandatory binaries and all three
-container images are private.
+cluster without it**. Six artifacts are private, and all six are mandatory:
+the `swarm-db` and `swarm-host-agent` binaries, the `provision-plugin-sdk`, and
+the `swarm-node`, `swarm-gatekeeper` and `pki-authority` container images. Two
+of them — `swarm-db` and the SDK — advertise a built-in fallback in the config
+comments and in `swarm-init.sh` that is not in the image.
 
 ### Decision
 
-Make each of the four private artifacts reachable without a credential — and
-let the other three credential classes be *absent* rather than public.
+**Bake every private artifact into the one-click image, pinned to an exact
+version by digest. Publish nothing.** Decided by the CTO on 2026-12-02; the
+earlier draft of this section offered publishing as an alternative and is
+superseded.
 
-1. **`github.token` becomes optional for release builds**, by making every
-   artifact a release build needs reachable anonymously. Two ways, per
-   artifact, for the CTO to choose from in SUP-983:
-   - *publish* — mirror the `swarm-db` and `swarm-host-agent` release assets
-     into the already-public `Super-Protocol/sp-vm` releases (where the kernel
-     and OVMF already live, `src/Dockerfile:55`), and make the three
-     `swarm-cloud` container packages public. Cheapest, and it keeps the
-     per-release tag selection the `tags.*` surface is built around.
-   - *bake* — pull the binaries and `podman save` the images into the rootfs at
-     build time, pinned by digest. Strongest (it also removes a runtime
-     dependency on ghcr being up and makes the image self-describing), but it
-     ties every component version to an image rebuild and grows the image by
-     the size of three container images.
+1. **No credential is needed because nothing is fetched.** The build pulls all
+   six private artifacts at image-build time — the two binaries and the SDK
+   from their GitHub release assets, the three container images via
+   `podman save` — and installs them into the rootfs, each pinned by SHA-256
+   digest in the same style as the existing low-level assets and swarm-db
+   schema (`src/Dockerfile:46-102`). The build has the credential; the running
+   node never does.
 
-   Recommendation: **publish the two binaries, bake the three images.** The
-   binaries are small, versioned per release and already have a public home;
-   the images are the part a customer cannot be asked to authenticate for, and
-   baking them by digest is also what makes the measured image a complete
-   description of what runs. Note for the CTO: making a package or repository
-   public is irreversible in practice, and `swarm-cloud` is `internal` — the
-   repositories stay as they are under this recommendation; only the three
-   container packages' visibility changes.
+   **No repository and no container package changes visibility.** `swarm-cloud`
+   and `swarm-db` stay `internal`, the three `ghcr.io/super-protocol/swarm-cloud`
+   packages stay private, and nothing becomes irreversibly public.
+
+   **`tags.*` and `github.token` stay exactly as they are** — optional
+   overrides for operator configs. An operator who sets `tags.swarm_db` still
+   gets a runtime download and still needs a token for it; the one-click
+   customer sets neither and gets the baked, pinned versions. This is also what
+   keeps D6 true for `cluster.sh`, OpenStack, GCP and bare metal, whose configs
+   all set `tags.*` today.
+
+   Two consequences to write into SUP-983 rather than discover during it. The
+   image grows by the size of three container images plus two binaries and the
+   SDK, so the measurement changes and a new signature is needed — routine, but it makes
+   every component bump an image rebuild and a re-signing. And the two
+   "built-in" fallbacks that the config comments and `swarm-init.sh:89`,
+   `:104` already promise finally become true, so those comments stop being
+   wrong.
 
 2. **PowerDNS credentials become absent.** `dns-manager` already completes
    cleanly without them — `apply` logs "nothing to sync" and returns
@@ -687,13 +745,23 @@ decided or corrected:
 - **SUP-983** (no private credentials) — **correct the premise**: there is no
   hauler airgap bundle to build on (D4), the inventory is four credential
   classes and not three, and three of them need no engineering at all — they
-  just stop being supplied. The real work is the two private binaries and the
-  three private container images, and the visibility decision is the CTO's.
-- **SUP-984** (Bicep template) — gains three requirements from this record:
+  just stop being supplied. The real work is one thing: **bake all six private
+  artifacts into the image, pinned by digest, publishing nothing** — the
+  `swarm-db`, `swarm-host-agent` and `provision-plugin-sdk` release assets and
+  the `swarm-node`, `swarm-gatekeeper` and `pki-authority` container images
+  (CTO decision, 2026-12-02). No repository or package visibility changes, and
+  `tags.*` / `github.token` stay as optional operator overrides. Note that the
+  image measurement changes, so the release needs a new signature.
+- **SUP-984** (Bicep template) — gains four requirements from this record:
   generate `networkID` with `newGuid()` per deployment (D2), set
   `bootstrap_before` to deployment time + 2 h and `seed: true` on index 0 only
-  (D3), surface `global_id` to the customer after deployment so they can create
-  the delegation (D5). Consider inline `userData` (D7) and default the nodes to
+  (D3), **make a redeploy idempotent** — generate `networkID` and
+  `bootstrap_before` only when they are not supplied, expose both as outputs,
+  and require them as explicit parameters on any later deployment of the same
+  cluster (D3, "Known limits"; a redeploy that re-mints either value strands
+  rebooting nodes or re-opens the creation window on a live cluster) — and
+  surface `global_id` to the customer after deployment so they can create the
+  delegation (D5). Consider inline `userData` (D7) and default the nodes to
   separate availability zones (D3).
 - **SUP-985** (Marketplace) — unchanged. Note for the listing copy: a Super
   Swarm does not survive the simultaneous loss of all its nodes, and on Azure
