@@ -36,16 +36,31 @@ SDK_RELEASE="${SDK_RELEASE:-sdk-pin-7bb0838c}"
 SDK_ASSET="${SDK_ASSET:-provision_plugin_sdk-1.0.0-py3-none-any.whl}"
 SDK_ASSET_SHA256="${SDK_ASSET_SHA256:-37d7c23b92760c41d329552317a5ea0bb3cd96f30ca5d56e0d89523bdd81e437}"
 
-# All five images are the same swarm-cloud revision (8de4e181), which is what
-# the tag records. They are separate ghcr packages with almost no shared
-# layers, so the archives cost what their own sizes say they cost.
+# All five images are one swarm-cloud revision (077ba74c), which is what the
+# tag records.
+#
+# They go into ONE shared oci: layout rather than an archive each (SUP-987).
+# The blob store is content-addressed, so a layer that two images share is
+# written once: after SUP-987 the three backend images are 17 identical layers
+# behind three manifests, and swarm-node and swarm-cloud-backend resolve to the
+# SAME manifest digest - one image under two package names. Five separate
+# archives would still weigh the sum of all five and the saving would never
+# reach the rootfs.
+#
+# A repeated digest in the table below is therefore expected, not a mistake:
+# the record is per package name, because the name is what the node composes
+# its image reference from, and the second ref costs the index entry alone.
 SWARM_IMAGE_REPOSITORY="${SWARM_IMAGE_REPOSITORY:-ghcr.io/super-protocol/swarm-cloud}"
-BAKED_IMAGE_TAG="${BAKED_IMAGE_TAG:-pin-8de4e181}"
-SWARM_NODE_IMAGE_DIGEST="${SWARM_NODE_IMAGE_DIGEST:-sha256:06749b93b079c07c198cfbd1487fdf86f2fb815b10c2612aec364c3162d1c514}"
-SWARM_GATEKEEPER_IMAGE_DIGEST="${SWARM_GATEKEEPER_IMAGE_DIGEST:-sha256:bcc53bfae230f621d31efc34d7ac200c17a0c71465a2e9ab9abf664c4d316b6d}"
-SWARM_CLOUD_BACKEND_IMAGE_DIGEST="${SWARM_CLOUD_BACKEND_IMAGE_DIGEST:-sha256:ddff907308c3a10b655a33d8a8810b79b2056560aafab58f56e8f648056f5e83}"
-SWARM_CLOUD_UI_IMAGE_DIGEST="${SWARM_CLOUD_UI_IMAGE_DIGEST:-sha256:73511b30b35aa24e6de01c60de3efa719b999891ee46b0d9022ab8b59f5b85d6}"
-AUTH_SERVICE_IMAGE_DIGEST="${AUTH_SERVICE_IMAGE_DIGEST:-sha256:1f4d85957db64d9e0807c6034f94bbe7faab5804c5d027336bde85117560004a}"
+BAKED_IMAGE_TAG="${BAKED_IMAGE_TAG:-pin-077ba74c}"
+# Subdirectory of the images export holding the shared layout. Every script
+# that touches it agrees through this name; the ref of each image inside it is
+# its package name.
+BAKED_IMAGE_LAYOUT="${BAKED_IMAGE_LAYOUT:-store}"
+SWARM_NODE_IMAGE_DIGEST="${SWARM_NODE_IMAGE_DIGEST:-sha256:9ded20e63e772111ba2e5dc9d2ca9c11ba53354cf91897cb2b29290d308cd549}"
+SWARM_GATEKEEPER_IMAGE_DIGEST="${SWARM_GATEKEEPER_IMAGE_DIGEST:-sha256:0742869739bbbf4153b1abd51fc35e8cc4884f27b079c5bda34a7ffc46837096}"
+SWARM_CLOUD_BACKEND_IMAGE_DIGEST="${SWARM_CLOUD_BACKEND_IMAGE_DIGEST:-sha256:9ded20e63e772111ba2e5dc9d2ca9c11ba53354cf91897cb2b29290d308cd549}"
+SWARM_CLOUD_UI_IMAGE_DIGEST="${SWARM_CLOUD_UI_IMAGE_DIGEST:-sha256:40b16a5eabdc2275fa273cb3eab39472db35e2a3a711717664599c0b751d1b21}"
+AUTH_SERVICE_IMAGE_DIGEST="${AUTH_SERVICE_IMAGE_DIGEST:-sha256:85e141cc0459a2fb03665199123a8b687657aa72644f100e96a8a8774198c2e4}"
 
 # tags.pki_authority has advertised a "built-in default" that did not exist.
 # This is it, and it needs no baking and no credential: the PKI authority is

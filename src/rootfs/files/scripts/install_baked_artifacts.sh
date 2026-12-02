@@ -30,10 +30,22 @@ log_info "recording the baked private runtime artifacts under ${BAKED_ROOT_IN_IM
 test -s "$target/bin/swarm-db-linux-amd64"
 test -s "$target/bin/swarm-host-agent"
 test -s "$target/etc/host-agent.yaml"
+layout="$target/images/${BAKED_IMAGE_LAYOUT}"
+test -s "$layout/index.json" \
+    || { log_err "the shared image layout is missing from $layout"; exit 1; }
 while read -r name _digest; do
     [ -n "${name:-}" ] || continue
-    test -s "$target/images/${name}.tar" \
-        || { log_err "the pin table lists ${name} but its archive is missing"; exit 1; }
+    # The ref has to be in the layout's index, or the node would pull a name
+    # that resolves to nothing.
+    python3 - "$layout/index.json" "$name" <<'PYEOF' || { log_err "the pin table lists ${name} but the shared layout has no such ref"; exit 1; }
+import json, sys
+index, want = sys.argv[1], sys.argv[2]
+refs = {
+    m.get("annotations", {}).get("org.opencontainers.image.ref.name")
+    for m in json.load(open(index)).get("manifests", [])
+}
+raise SystemExit(0 if want in refs else 1)
+PYEOF
 done <<< "$BAKED_IMAGES"
 chmod 0755 "$target/bin/swarm-db-linux-amd64" "$target/bin/swarm-host-agent"
 
@@ -52,3 +64,4 @@ log_info "baked artifacts installed:"
 du -sh "$target/bin" "$target/images" | while read -r size path; do
     log_info "  ${size}  ${path#"$OUTPUTDIR"}"
 done
+log_info "  (the images figure is the shared blob store, not the sum of the images)"

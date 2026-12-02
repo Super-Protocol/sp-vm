@@ -25,7 +25,7 @@ ExecStart=/usr/local/bin/sp-boot-attempt.sh \
     --impact "This node has no swarm-node, swarm-cloud-api, swarm-cloud-ui or" \
     --impact "auth-service image, so swarm-node and swarm-services stay down." \
     --detail "full log:  /var/log/swarm-images-load.log" \
-    --detail "archives:  /usr/local/lib/swarm-baked/images" \
+    --detail "layout:    /usr/local/lib/swarm-baked/images/store (one shared blob store)" \
     --detail "list:      /etc/swarm/baked-images (written by swarm-init)" \
     -- /bin/bash /usr/local/bin/swarm-images-load.sh
 # An import that only succeeds after boot has to revive the units it gated:

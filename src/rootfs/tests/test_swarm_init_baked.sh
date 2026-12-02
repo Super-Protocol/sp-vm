@@ -58,15 +58,32 @@ baked_pki="v9.9.9-pki"
 # --- fixtures -----------------------------------------------------------------
 
 make_baked_root() {
-    local root="$1" name
-    mkdir -p "$root/bin" "$root/etc" "$root/images"
+    local root="$1"
+    mkdir -p "$root/bin" "$root/etc" "$root/images/store/blobs/sha256"
     printf '#!/bin/sh\necho baked-swarm-db\n' > "$root/bin/swarm-db-linux-amd64"
     printf '#!/bin/sh\necho baked-host-agent\n' > "$root/bin/swarm-host-agent"
     chmod 0755 "$root/bin/swarm-db-linux-amd64" "$root/bin/swarm-host-agent"
     printf 'socketPath: /var/run/swarm-agent.sock\n' > "$root/etc/host-agent.yaml"
-    for name in "${baked_image_names[@]}"; do
-        printf 'oci-archive-stand-in for %s\n' "$name" > "$root/images/${name}.tar"
-    done
+    # One shared OCI layout whose refs are the package names, as the build
+    # writes it. swarm-node and swarm-cloud-backend deliberately carry the same
+    # digest: after SUP-987 they are one image under two package names.
+    printf '{"imageLayoutVersion":"1.0.0"}\n' > "$root/images/store/oci-layout"
+    python3 -I -c '
+import json, sys
+names = sys.argv[2:]
+shared = "sha256:" + "a" * 64
+own = {n: ("sha256:" + format(i, "064x")) for i, n in enumerate(names, start=1)}
+manifests = [
+    {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": shared if n in ("swarm-node", "swarm-cloud-backend") else own[n],
+        "size": 1023,
+        "annotations": {"org.opencontainers.image.ref.name": n},
+    }
+    for n in names
+]
+json.dump({"schemaVersion": 2, "manifests": manifests}, open(sys.argv[1], "w"))
+' "$root/images/store/index.json" "${baked_image_names[@]}"
     cat > "$root/versions.env" <<ENV
 BAKED_SWARM_DB_VERSION=${baked_swarm_db}
 BAKED_HOST_AGENT_VERSION=${baked_host_agent}
@@ -327,9 +344,13 @@ got_count="$(grep -c . "$list" 2>/dev/null || true)"
 [[ "$(sort -u "$list" | grep -c .)" == "$want_count" ]] \
     || fail "one-click: the import list repeats an archive"
 for name in "${baked_image_names[@]}"; do
-    assert_contains "$list" "/images/${name}.tar" \
-        "one-click: ${name}.tar is missing from the import list"
+    grep -qx -- "$name" "$list" \
+        || fail "one-click: ${name} is missing from the import list"
 done
+# Names, not paths: the images share one layout, so there is no per-image file
+# to point at and a path here would mean the loader was still reading archives.
+! grep -q '/' "$list" \
+    || fail "one-click: the import list holds paths rather than image names: $(tr '\n' ' ' < "$list")"
 
 # --- case 2: today'"'"'s operator shape, same image ---------------------------
 
@@ -384,9 +405,7 @@ assert_contains "$case_root/log/swarm-init.log" "no built-in swarm-db binary" \
 load_root="$test_root/load"
 mkdir -p "$load_root"/{etc/swarm,stubs,log}
 make_baked_root "$load_root/baked"
-printf '%s\n' "$load_root/baked/images/swarm-node.tar" \
-              "$load_root/baked/images/swarm-cloud-ui.tar" \
-    > "$load_root/etc/swarm/baked-images"
+printf '%s\n' swarm-node swarm-cloud-ui > "$load_root/etc/swarm/baked-images"
 cat > "$load_root/stubs/podman" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$PODMAN_LOG"
@@ -400,15 +419,18 @@ chmod 0755 "$load_root/stubs/podman"
 PODMAN_LOG="$load_root/log/podman.log" \
 SWARM_IMAGES_ETC_SWARM="$load_root/etc/swarm" \
 SWARM_IMAGES_BAKED_ROOT="$load_root/baked" \
+SWARM_IMAGES_LAYOUT="$load_root/baked/images/store" \
 SWARM_IMAGES_PODMAN="$load_root/stubs/podman" \
     bash "$images_load" > "$load_root/log/load.log" 2>&1
 load_status=$?
 (( load_status == 0 )) \
     || fail "import: swarm-images-load failed ($load_status): $(tail -3 "$load_root/log/load.log")"
 for name in swarm-node swarm-cloud-ui; do
+    # One shared layout, addressed by ref - not an archive per image, which is
+    # what made the rootfs pay for every shared layer five times (SUP-987).
     assert_contains "$load_root/log/podman.log" \
-        "pull --quiet oci-archive:$load_root/baked/images/${name}.tar" \
-        "import: ${name}.tar was not imported"
+        "pull --quiet oci:$load_root/baked/images/store:${name}" \
+        "import: ${name} was not imported from the shared layout"
     # The tag has to be the exact string swarm-init wrote into the env files,
     # because that is what swarm-node.service composes its reference from.
     assert_contains "$load_root/log/podman.log" \
@@ -434,6 +456,7 @@ chmod 0755 "$load_root/stubs/podman"
 PODMAN_LOG="$load_root/log/podman.log" \
 SWARM_IMAGES_ETC_SWARM="$load_root/etc/swarm" \
 SWARM_IMAGES_BAKED_ROOT="$load_root/baked" \
+SWARM_IMAGES_LAYOUT="$load_root/baked/images/store" \
 SWARM_IMAGES_PODMAN="$load_root/stubs/podman" \
     bash "$images_load" > "$load_root/log/load2.log" 2>&1 \
     || fail "import: a re-run over an already-populated store failed"

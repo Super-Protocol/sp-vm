@@ -624,18 +624,32 @@ Without them a credential-free cluster forms and then has no API, no UI and no
 login — which is not the product the one-click template sells. They are baked.
 
 **So the baked set is five images plus two binaries plus the SDK**, all of one
-swarm-cloud revision (`8de4e181`):
+swarm-cloud revision (`077ba74c`):
 
-| Artifact | Pin | Cost in the rootfs |
+| Artifact | Pin | Own compressed size |
 |---|---|---|
 | `swarm-db` binary | release `v1.1.4` | 63.0 MiB |
 | `swarm-host-agent` + `host-agent.yaml` | release `release-pin-7bb0838c` | 8.5 MiB |
 | `provision-plugin-sdk` | release `sdk-pin-7bb0838c`, installed into the rootfs at build | 0.1 MiB |
-| `swarm-node` image | amd64 manifest digest | 830.2 MiB |
-| `swarm-cloud-backend` image | amd64 manifest digest | 830.2 MiB |
-| `auth-service` image | amd64 manifest digest | 827.8 MiB |
-| `swarm-cloud-ui` image | amd64 manifest digest | 116.1 MiB |
+| `swarm-node` image | amd64 manifest digest | 830.5 MiB |
+| `swarm-cloud-backend` image | **the same digest as `swarm-node`** | — (one image, two package names) |
+| `auth-service` image | amd64 manifest digest | 830.5 MiB |
+| `swarm-cloud-ui` image | amd64 manifest digest | 116.3 MiB |
 | `swarm-gatekeeper` image | amd64 manifest digest | 11.5 MiB |
+
+The right-hand column is each image's own weight and does **not** add up to
+what the rootfs pays. SUP-987 rebuilt the three backend images from one layer
+set, so they are 17 identical layers behind three manifests and two of them are
+the same manifest; the five images go into **one shared `oci:` layout**, whose
+blob store is content-addressed, so a layer two images share is stored once.
+The five weigh 2619.5 MiB separately and **958.4 MiB as one layout (38 unique
+blobs)**, measured from the registry manifests of `077ba74c`.
+
+A repeated digest in the pin table is therefore expected rather than a mistake:
+the record is per *package name*, because the name is what a node composes its
+image reference from, and the second ref costs one index entry. `podman` reads
+a layout ref directly — verified on podman 4.9.3, the version this image ships
+— and both refs resolve to one image id, so the alias is free at runtime too.
 
 ### The one version the config still has to carry: `tags.services`
 
@@ -725,10 +739,11 @@ change, and the one-click flow does not work without it.
 
 ### Three sizes worth knowing before this ships
 
-- **The rootfs grows by ~2.42 GiB** (the five archives; the layer blobs are
-  copied compressed, and the five images share only ~137 MiB of blobs). The raw
-  `.img` goes from ~4.11 GiB to ~6.5 GiB, and the published `.img.zst` grows by
-  about the same, since the added content is already compressed.
+- **The rootfs grows by ~0.94 GiB** — the shared layout, whose blobs are the
+  registry's compressed ones. The raw `.img` goes from ~4.11 GiB to ~5.1 GiB,
+  and the published `.img.zst` grows by about the same, since the added content
+  is already compressed. Before SUP-987 this was ~2.42 GiB; an archive per
+  image would still be, because five archives cannot share a blob.
 - **Runtime storage does not change.** The initramfs reformats the state disk
   with a fresh LUKS key on every boot (`src/initramfs/files/init.sh:245-258`),
   so `/var/lib/containers` starts empty and these images were being pulled from
@@ -738,12 +753,13 @@ change, and the one-click flow does not work without it.
   one bounded attempt of up to 840s, which is why it is its own unit rather
   than more work inside `swarm-init`'s budget (SUP-375).
 
-Three of the five images are nearly identical in size and share almost no
-layers, which is a swarm-cloud build-cache artefact rather than a fact about
-the code: built so that `swarm-node`, `swarm-cloud-backend` and `auth-service`
-shared their base and dependency layers, the baked set would be roughly 1 GiB
-instead of 2.42 GiB. That is the single highest-value follow-up on this
-decision.
+That saving is **not** automatic, and it was the point of SUP-987
+(`swarm-cloud#322`, merged as `077ba74c`): three of the five images used to be
+nearly identical in size while sharing almost no layers, which was a build-cache
+artefact rather than a fact about the code. Sharing the base and dependency
+layers took the union from 2478.9 MiB to 958.4 MiB. Two things had to change
+here for it to reach the rootfs at all — one shared layout instead of an archive
+per image, and a pin table that tolerates one digest under two names.
 
 ### What a one-click cluster cannot do
 

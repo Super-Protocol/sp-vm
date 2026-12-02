@@ -170,6 +170,10 @@ for name in swarm-node swarm-gatekeeper swarm-cloud-backend swarm-cloud-ui auth-
     assert_in "$out" "ghcr.io/super-protocol/swarm-cloud/${name}: not readable" \
         "ghcr copy failure: ${name} is missing from the report"
 done
+# A half-written layout must not be left where a local build's cache would
+# find it and look populated.
+[[ ! -e "$case_dir/out/store" ]] \
+    || fail "ghcr copy failure: a partial shared layout was left behind"
 assert_in "$out" "5 baked container image(s) could not be copied" \
     "ghcr copy failure: the summary does not count every package"
 assert_in "$out" "Manage Actions access" \

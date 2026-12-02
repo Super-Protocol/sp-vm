@@ -29,26 +29,41 @@ if [ -r "$BAKED_ROOT/versions.env" ]; then
 fi
 
 # Claims the built-in copy of one container image: sets BAKED_TAG to the tag it
-# was imported under and records its archive for swarm-images-load.service.
+# will be imported under and records its name for swarm-images-load.service.
 # Returns non-zero when the image is not built into this release, so each
-# default is gated on its own archive rather than on the version record alone.
+# default is gated on the shared layout really holding that ref rather than on
+# the version record alone.
 #
 # Only the images a tags.* entry did NOT override are recorded. An operator
 # config that pins its own tags keeps paying for a registry pull and nothing
-# else; importing archives it will never run would add minutes of disk work to
+# else; importing images it will never run would add minutes of disk work to
 # every boot of every existing cluster.
+BAKED_IMAGE_LAYOUT_DIR="${SWARM_INIT_BAKED_LAYOUT:-$BAKED_ROOT/images/store}"
 declare -a BAKED_IMAGES_TO_LOAD=()
 BAKED_TAG=""
 use_baked_image() {
-    local name="$1" archive="$BAKED_ROOT/images/$1.tar" recorded
+    local name="$1" recorded
     BAKED_TAG=""
-    [ -n "$BAKED_IMAGE_TAG" ] && [ -s "$archive" ] || return 1
+    [ -n "$BAKED_IMAGE_TAG" ] || return 1
+    [ -s "$BAKED_IMAGE_LAYOUT_DIR/index.json" ] || return 1
+    # The images share one OCI layout, so presence is a ref in its index
+    # rather than a file of its own.
+    python3 - "$BAKED_IMAGE_LAYOUT_DIR/index.json" "$name" <<'PYEOF' || return 1
+import json, sys
+index, want = sys.argv[1], sys.argv[2]
+try:
+    manifests = json.load(open(index)).get("manifests", [])
+except (OSError, ValueError):
+    raise SystemExit(1)
+refs = {m.get("annotations", {}).get("org.opencontainers.image.ref.name") for m in manifests}
+raise SystemExit(0 if want in refs else 1)
+PYEOF
     BAKED_TAG="$BAKED_IMAGE_TAG"
-    # Two tags can name one image: the gatekeeper flavours share an archive.
+    # Two tags can name one image: the gatekeeper flavours share a ref.
     for recorded in ${BAKED_IMAGES_TO_LOAD[@]+"${BAKED_IMAGES_TO_LOAD[@]}"}; do
-        [ "$recorded" = "$archive" ] && return 0
+        [ "$recorded" = "$name" ] && return 0
     done
-    BAKED_IMAGES_TO_LOAD+=("$archive")
+    BAKED_IMAGES_TO_LOAD+=("$name")
 }
 
 # Read a scalar value from /sp/swarm/config.yaml via python3+pyyaml
@@ -330,7 +345,7 @@ mkdir -p "$ETC_SWARM"
 : > "$BAKED_IMAGE_LIST"
 if [ "${#BAKED_IMAGES_TO_LOAD[@]}" -gt 0 ]; then
     printf '%s\n' "${BAKED_IMAGES_TO_LOAD[@]}" > "$BAKED_IMAGE_LIST"
-    log "built-in images to import under tag ${BAKED_IMAGE_TAG} (${#BAKED_IMAGES_TO_LOAD[@]}): ${BAKED_IMAGES_TO_LOAD[*]##*/}"
+    log "built-in images to import under tag ${BAKED_IMAGE_TAG} (${#BAKED_IMAGES_TO_LOAD[@]}): ${BAKED_IMAGES_TO_LOAD[*]}"
 else
     log "no built-in images to import: every image tag comes from the config"
 fi

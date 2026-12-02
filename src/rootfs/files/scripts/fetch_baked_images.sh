@@ -1,16 +1,17 @@
 #!/bin/bash
 
-# SUP-983: copy the private swarm-cloud container images into /images as
-# oci-archives, using the build-time token at /run/secrets/github_token.
+# SUP-983: copy the private swarm-cloud container images into one shared oci:
+# layout under /images, using the build-time token.
 #
 # Each image is addressed by its amd64 manifest digest. skopeo verifies that
 # digest against the registry and writes the same manifest bytes into the
-# archive, so validate_baked_images.sh can re-check the identical pin with no
+# layout, so validate_baked_images.sh can re-check the identical pin with no
 # network and no credential. Addressing the digest also pins the platform: the
 # registry tags are multi-arch indexes.
 #
-# The layer blobs are copied as they are stored in the registry, so an archive
-# weighs what the registry's compressed image weighs.
+# The layer blobs are copied as the registry stores them, so the layout weighs
+# what the registry's compressed images weigh - minus everything they share,
+# because one layout has one content-addressed blob store (SUP-987).
 #
 # Like fetch_private_releases.sh, every image is attempted before the script
 # gives up: ghcr grants are per package, and learning about one missing grant
@@ -67,12 +68,13 @@ while read -r name digest; do
     baked_assert_manifest_pin "$digest" "$name"
     ref="${SWARM_IMAGE_REPOSITORY}/${name}@${digest}"
     echo "copying ${ref}"
+    # The ref inside the layout is the package name: it is what the node
+    # composes its image reference from, and two names may share one digest.
     if skopeo copy --authfile "$authfile" \
             "docker://${ref}" \
-            "oci-archive:${OUTPUT_DIR}/${name}.tar:${BAKED_IMAGE_TAG}"; then
+            "oci:${OUTPUT_DIR}/${BAKED_IMAGE_LAYOUT}:${name}"; then
         continue
     fi
-    rm -f "${OUTPUT_DIR}/${name}.tar"
     # A package the credential cannot read answers 403 on the token exchange,
     # which skopeo reports as unauthorized - indistinguishable from a package
     # that does not exist, so name both.
@@ -81,6 +83,9 @@ while read -r name digest; do
 done <<< "$BAKED_IMAGES"
 
 if [ "${#failures[@]}" -gt 0 ]; then
+    # A partial layout is not a usable one, and leaving it behind would let a
+    # local build's cache look populated.
+    rm -rf "${OUTPUT_DIR}/${BAKED_IMAGE_LAYOUT}"
     echo >&2
     echo "${#failures[@]} baked container image(s) could not be copied:" >&2
     printf '  - %s\n' "${failures[@]}" >&2
@@ -93,4 +98,5 @@ if [ "${#failures[@]}" -gt 0 ]; then
     exit 1
 fi
 
-echo "all baked container images copied"
+echo "all baked container images copied into ${OUTPUT_DIR}/${BAKED_IMAGE_LAYOUT}"
+du -sh "${OUTPUT_DIR}/${BAKED_IMAGE_LAYOUT}" 2>/dev/null || true
