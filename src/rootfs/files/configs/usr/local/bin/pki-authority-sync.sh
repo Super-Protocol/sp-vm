@@ -236,6 +236,7 @@ write_state() {
         printf '  "reason_class": "%s",\n' "$(sanitize "$reason_class")"
         printf '  "reason": "%s",\n' "$(sanitize "$reason")"
         printf '  "authority_servers": %s,\n' "$(servers_json "$servers")"
+        printf '  "ca_discovery": %s,\n' "$ca_discovery_json"
         printf '  "attempt_log": "%s",\n' "$attempt_log"
         printf '  "updated_at": "%s"\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
         printf '}\n'
@@ -358,6 +359,110 @@ terminal_http_status() {
     return 0
 }
 
+# SUP-981: a node with pki_authority.caDiscovery has no pinned caBundle. It
+# fetches its trust anchor from its listed peers, and four things can go wrong
+# there that `exit-1` says nothing about - no peer answered, the single root was
+# refused, it belongs to another swarm, or two peers served different roots and
+# the swarm has already forked.
+#
+# The client names which one on one line of its own output
+# (tee-pki ca-discovery.ts):
+#
+#   CA discovery failed [<class>]: <summary>; roots=<fingerprint>@<server>,...
+#
+# Everything below picks FROM THAT LINE and composes the record itself, so the
+# COMPOSED-never-CAPTURED rule at the top of this file still holds: the class
+# has to equal one of four literals written here, each fingerprint has to match
+# a 16-lower-hex shape, and each server has to be a string this script already
+# parsed out of the rendered config. No other byte of the line can reach the
+# record.
+readonly ca_discovery_marker='CA discovery failed ['
+readonly -a ca_discovery_classes=(
+    ca-discovery-no-peer
+    ca-discovery-root-rejected
+    ca-discovery-root-mismatch
+    ca-discovery-root-conflict
+)
+# A fingerprint is the first 16 hex characters of the root's SHA-256. Short
+# deliberately: redact() suppresses a 40+ character hex run and a 20+ pair
+# colon-delimited one whole, and this value is only useful if it survives to
+# the console an operator is reading.
+readonly ca_discovery_fingerprint_re='^[0-9a-f]{16}$'
+
+# The last marker line's class, or nothing.
+ca_discovery_class() {
+    local line candidate class best=""
+    [[ -s "$attempt_log" ]] || return 0
+    while IFS= read -r line; do
+        candidate="${line##*"$ca_discovery_marker"}"
+        candidate="${candidate%%]*}"
+        for class in "${ca_discovery_classes[@]}"; do
+            if [[ "$candidate" == "$class" ]]; then
+                best="$class"
+                break
+            fi
+        done
+    done < <(grep -F "$ca_discovery_marker" "$attempt_log" 2>/dev/null)
+    [[ -n "$best" ]] && printf '%s' "$best"
+    return 0
+}
+
+# True iff $1 is one of the authority addresses this script parsed out of the
+# rendered sync-client config. That is what makes the addresses in the record
+# ours rather than the client's.
+is_authority_server() {
+    local candidate="$1" server
+    while IFS= read -r server; do
+        [[ "$server" == "$candidate" ]] && return 0
+    done <<<"${servers-}"
+    return 1
+}
+
+# Count of distinct roots in the last marker line, and the record's
+# ca_discovery object in $ca_discovery_json. Sets both or neither.
+ca_discovery_parse_roots() {
+    local line pairs pair fingerprint server index found
+    local -a fingerprints=() grouped=()
+
+    line="$(grep -F "$ca_discovery_marker" "$attempt_log" 2>/dev/null | tail -n1)"
+    pairs="${line##*; roots=}"
+    [[ "$pairs" == "$line" ]] && pairs=""
+
+    while IFS= read -r pair; do
+        [[ -n "$pair" ]] || continue
+        fingerprint="${pair%%@*}"
+        server="${pair#*@}"
+        [[ "$fingerprint" =~ $ca_discovery_fingerprint_re ]] || continue
+        is_authority_server "$server" || continue
+
+        found=-1
+        for index in "${!fingerprints[@]}"; do
+            if [[ "${fingerprints[index]}" == "$fingerprint" ]]; then
+                found="$index"
+                break
+            fi
+        done
+        if (( found < 0 )); then
+            fingerprints+=("$fingerprint")
+            grouped+=("\"$server\"")
+        else
+            grouped[found]="${grouped[found]}, \"$server\""
+        fi
+        # Note the trailing newline: `read` returns non-zero on an
+        # unterminated final line and the loop body never runs for it, which
+        # would silently drop the last root of every list.
+    done < <(printf '%s\n' "$pairs" | tr ',' '\n')
+
+    local roots_json="" index
+    for index in "${!fingerprints[@]}"; do
+        (( index )) && roots_json+=", "
+        roots_json+="{\"fingerprint\": \"${fingerprints[index]}\", \"servers\": [${grouped[index]}]}"
+    done
+
+    ca_discovery_root_count="${#fingerprints[@]}"
+    ca_discovery_json="{\"class\": \"$ca_discovery_class_value\", \"roots\": [${roots_json}]}"
+}
+
 # True for the first few attempts, whenever the failure changes KIND, and then
 # once every console_full_every attempts.
 console_wants_full_block() {
@@ -453,6 +558,15 @@ printf '%s\n' "$attempt" >"$attempt_file" 2>/dev/null || true
 
 servers="$(authority_servers)"
 servers_oneline="$(printf '%s' "$servers" | tr '\n' ' ')"
+server_count="$(grep -c '[^[:space:]]' <<<"$servers" || true)"
+
+# null until a discovery failure is parsed: every other outcome - including
+# every pinned-bundle outcome, which is every swarm in use today - leaves the
+# field untouched, so the record is byte-identical to before apart from one
+# `"ca_discovery": null` line.
+ca_discovery_json=null
+ca_discovery_class_value=""
+ca_discovery_root_count=0
 
 write_state attempting "sync attempt ${attempt} in progress" "" attempting false
 
@@ -514,6 +628,30 @@ terminal=false
 if (( rc == 124 || rc == 137 )); then
     reason="the authority did not complete the sync within ${attempt_timeout}s"
     reason_class="timeout"
+elif ca_discovery_class_value="$(ca_discovery_class)" && [[ -n "$ca_discovery_class_value" ]]; then
+    ca_discovery_parse_roots
+    # None of the four is terminal. The asymmetry documented for
+    # terminal_http_status decides it: each of them can clear without this node
+    # being touched - a peer that had not opened :9443 yet answers on the next
+    # attempt, a redeployment onto the same addresses stops serving its old
+    # root, and a fork is retried in case the disagreement was transient
+    # (docs/09-self-assembly.md, D2). A wrong terminal: true here would tell an
+    # operator to replace a node that was about to join.
+    case "$ca_discovery_class_value" in
+        ca-discovery-no-peer)
+            reason="none of the ${server_count} listed peer(s) served a root CA"
+            ;;
+        ca-discovery-root-conflict)
+            reason="listed peers served ${ca_discovery_root_count} different root CAs; this swarm has forked"
+            ;;
+        ca-discovery-root-mismatch)
+            reason="the discovered root CA belongs to another swarm"
+            ;;
+        *)
+            reason="the discovered root CA failed root certificate verification"
+            ;;
+    esac
+    reason_class="$ca_discovery_class_value"
 else
     http_status="$(terminal_http_status)"
     if [[ "$http_status" == 403 ]]; then

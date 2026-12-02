@@ -238,6 +238,42 @@ fingerprint check then all live in one package with one test suite, and
 (`tee-pki/packages/pki-sync-client/src/config.ts:15-31`). sp-vm renders the
 config and nothing else.
 
+### Accepted deviations from this decision, as implemented
+
+Recorded here because the record is what later work reads, and because both
+were deliberate rather than incidental.
+
+1. **The `networkID` comparison runs FIRST, not as step 4.** Step 3's five
+   checks are listed above as a sequence ending in the `mrEnclave` registry
+   lookup, and step 4 then asks about the extension. SUP-980 put the comparison
+   ahead of every other extension check
+   (`pki-sync-client/src/root-certificate-verifier.ts`,
+   `verifyRootCertificateTrust`). Two reasons. A root belonging to another
+   swarm is then always refused with the typed error — `ca-discovery-root-mismatch`
+   rather than whichever of the five it happened to fail first — which is the
+   whole point of naming the refusal. And the five checks short-circuit on an
+   `untrusted` network type, returning before any evidence work; a `networkID`
+   check placed after them would simply not run on an untrusted network.
+2. **`networkTypeFile` is MANDATORY whenever `requireNetworkID` is set.** On
+   the pinned path it is optional, and `resolveLocalNetworkType` defaults to
+   `untrusted` when it is absent — which skips TEE evidence verification
+   entirely. That default is safe behind an operator's pin and not safe behind
+   a peer-supplied root, so a discovering node must state its network type
+   instead of inheriting the default. `SyncClient` refuses the combination at
+   construction, before any peer is contacted.
+
+A third, smaller one, in sp-vm rather than tee-pki: **`networkID` is rendered
+into the `generate-chain` root entry for every provider that declares one**,
+not only for a self-assembly seed. A seed MUST have it — a root without the
+extension is refused by every joiner that discovered it, so the deployment
+would never assemble and every joiner would report
+`ca-discovery-root-mismatch`. Making it conditional on `caDiscovery` would have
+been the narrower change, but a pinned root is verified without the extension
+ever being read (SUP-980), so rendering it unconditionally costs an
+orchestrator-created swarm nothing and leaves it discoverable later. A config
+that declares no `networkID` still renders no extension, so no existing
+provider path can start failing on a field it never set.
+
 ### Confirmation: the root does not carry `networkID` today
 
 Asked for in SUP-979 Q2, and confirmed on both sides:
