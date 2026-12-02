@@ -1130,6 +1130,27 @@ class SeedRuleHealthRecord(unittest.TestCase):
         self.assertEqual(record["no_peer_serves_ca"], False)
         self.assertNotIn("10.0.0.", record["reason"])
 
+    def test_a_sentinel_that_cannot_be_written_says_so(self):
+        # The window can then never complete, so without this the node sits in
+        # `attempting` for the rest of the deployment's life with nothing on
+        # :9180 to explain it.
+        # A regular file where the sentinel's parent directory should be, so
+        # the mkdir inside persist_quiet_since fails. A read-only directory
+        # would not do it: the image build runs these suites as root, and root
+        # writes through the mode bits.
+        blocker = self.directory / "not-a-directory"
+        blocker.write_text("", encoding="utf-8")
+        self.sentinel = blocker / "quiet-since"
+
+        mode, record = self.record(seed_config())
+        self.assertIsNone(mode)
+        self.assertEqual(record["state"], "attempting")
+        self.assertEqual(record["reason_class"], helper.SEED_REASON_QUIET_WINDOW)
+        self.assertIn("cannot be written", record["reason"])
+        # The path is a /run path and not a secret, but the record is served on
+        # an unauthenticated port and the log line already names it.
+        self.assertNotIn(str(self.sentinel), record["reason"])
+
     def test_creating_the_swarm_is_published_too(self):
         self.sentinel.write_text(
             f"{int((SEED_NOW - timedelta(seconds=QUIET)).timestamp())}\n",

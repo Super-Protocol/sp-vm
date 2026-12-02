@@ -897,8 +897,10 @@ def read_quiet_since(path: Path) -> datetime | None:
         return None
 
 
-def persist_quiet_since(path: Path, moment: datetime | None) -> None:
+def persist_quiet_since(path: Path, moment: datetime | None) -> bool:
     """Record the start of the current silence streak, or clear it.
+
+    Returns False when the sentinel could not be made to say `moment`.
 
     Cleared by every verdict that did NOT come from the window - a worker, a
     closed window, a peer that answered - so a stale sentinel can never feed a
@@ -908,14 +910,17 @@ def persist_quiet_since(path: Path, moment: datetime | None) -> None:
 
     A streak that cannot be written never completes, so the seed keeps probing
     and never creates a swarm. That is the safe direction, so the failure is
-    logged rather than raised.
+    logged rather than raised - but the caller is told, because a seed stuck in
+    `attempting` for a reason that is nowhere on :9180 is not diagnosable from
+    outside the guest.
     """
     if moment is None:
         try:
             path.unlink(missing_ok=True)
         except OSError as error:
             log("WARN", f"Could not clear the quiet-window sentinel {path}: {error}")
-        return
+            return False
+        return True
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -924,6 +929,8 @@ def persist_quiet_since(path: Path, moment: datetime | None) -> None:
         temporary.replace(path)
     except OSError as error:
         log("WARN", f"Could not record the quiet-window start in {path}: {error}")
+        return False
+    return True
 
 
 def publish_seed_rule_health(verdict: SeedRuleVerdict) -> None:
@@ -1071,7 +1078,17 @@ def detect_self_assembly_state(
         persist_quiet_since(sentinel, None)
         raise
 
-    persist_quiet_since(sentinel, verdict.quiet_since)
+    if not persist_quiet_since(sentinel, verdict.quiet_since) and verdict.mode is None:
+        # Otherwise this node sits in `attempting`/`seed-quiet-window` for the
+        # rest of the deployment's life with nothing on :9180 to say why the
+        # window never completes. The path stays out of the record and in the
+        # log line above it: the record is served on an unauthenticated port.
+        verdict = verdict._replace(
+            reason=verdict.reason
+            + ". WARNING: the quiet-window sentinel under /run cannot be written, "
+            "so the window can never complete and this seed will never create a swarm"
+        )
+
     publish_seed_rule_health(verdict)
 
     # The addresses go on the console and in the journal, where only this guest

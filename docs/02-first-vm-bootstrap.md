@@ -252,6 +252,13 @@ helper writes no mode file and exits `75`, leaving the retry to the unit's
 create a swarm on a fresh deployment, during which its joiners retry their own
 enrolment on the same loop.
 
+That wait is reported as a wait and not as a failure: the unit passes
+`--retry-exit-code 75` to `sp-boot-attempt.sh`, so on that one code the runner
+publishes `attempting` / `retry-pending` in `pki-vm-mode.json` and prints a
+single `waiting (attempt N)` line instead of the ~25-line failure block — while
+still exiting non-zero, so the retry loop keeps firing. `:9180` rolls the node
+up as `booting` throughout, which is what it is.
+
 Like every cluster today, a self-assembled one does not survive losing all its
 nodes at once: after the creation window closes, condition 2 refuses the seed as
 well, and the cluster stays down rather than silently coming back empty.
@@ -291,6 +298,17 @@ Each attempt publishes its verdict to `/run/sp-health/<unit>.json` — `state`
 (`attempting` / `ok` / `failed`), the attempt number, the exit code, a stable
 `reason_class`, and a pointer to that attempt's log. `/run` is tmpfs, so a
 reboot cannot leave a node looking initialised before it has initialised again.
+
+Not every non-zero exit is a failure. A unit may declare one or more codes as
+*retries* with `--retry-exit-code <n>`, for a decision that legitimately needs
+more than one attempt: the record then stays `attempting` with
+`reason_class: retry-pending`, the console gets one short `waiting (attempt N)`
+line instead of the failure block, and the exit is still non-zero so
+`Restart=on-failure` keeps firing. `pki-vm-mode.service` is the only unit that
+uses it today (`--retry-exit-code 75`, for the self-assembly seed rule's quiet
+window). Success and the unbounded-attempt verdicts — `0`, `124`, `137`, `143`
+— may never be declared, and a unit that declares nothing reports exactly as it
+did before the flag existed.
 
 A failure is also written to `/dev/console`, naming what stays down and the tail
 of the attempt's own output. On a `-release` image there is no SSH and no

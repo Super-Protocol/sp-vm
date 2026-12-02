@@ -417,7 +417,7 @@ row of the table below is a unit test over those three inputs, so the whole of
 D3 is checkable without an Azure deployment — the property `boot_guard_verdict`
 has on the OpenStack side (§0.5).
 
-Four things the decision needed that the decision itself does not say:
+Five things the decision needed that the decision itself does not say:
 
 **The quiet window accumulates across attempts; nothing sleeps through it.**
 `pki-vm-mode.service` makes one bounded attempt of 180 s under
@@ -435,11 +435,44 @@ contract applied unchanged, with no new timer and no new unit. It also samples
 better than a single sleep would: ~20 probe rounds spread over the window are
 ~20 independent chances to see a peer that came back.
 
+**A retry is not a failure, and `sp-boot-attempt.sh` has to be told which code
+means which.** The runner treats every non-zero exit alike (`:367`,
+`:390-391`), so without a way to tell them apart the ten minutes an ordinary
+fresh deployment spends waiting would publish `state: failed`,
+`reason_class: exit-75` in `pki-vm-mode.json` — this unit's **gate** record,
+contradicting the `attempting` in `pki-seed-rule.json` — and print the full
+~25-line failure block, `--impact` lines included, on the one diagnostic
+channel a `-release` guest has. Every healthy deployment would read as an
+incident, on exactly the path SUP-984's QA inspects through the Azure boot
+diagnostics.
+
+So the runner gains an opt-in `--retry-exit-code <n>` (repeatable), and
+`pki-vm-mode.service` passes `--retry-exit-code 75`. On a declared code the
+runner writes `attempting` / `retry-pending`, prints one short
+`[pki-vm-mode] waiting (attempt N): ...` line, keeps the console throttle key
+up to date so a *real* failure arriving after a run of retries still prints its
+block, and exits with the code rather than `0` — `RemainAfterExit=yes` would
+otherwise treat the unit as started and stop the very loop that is doing the
+waiting. `0`, `124`, `137` and `143` are refused as retry codes: those are
+success and the unbounded-attempt verdicts, and a unit able to downgrade them to
+a quiet retry would silence the state the runner exists to surface. A unit that
+declares no retry code behaves exactly as it did before the flag existed, which
+is the compatibility claim for the other three gate units.
+
+Because the runner publishes no `ttl_sec`, an `attempting` record never goes
+stale (tee-pki `node-health.ts`, `isStale`), so the rollup reads `booting` for
+as long as the window lasts — the correct verdict for a node that is still
+deciding.
+
 The streak lives in `/run`, which is tmpfs, so it cannot survive a reboot —
 required rather than incidental, because "has any peer served a CA *since this
 node booted*" is a per-boot question. It is validated by content, not existence:
 an empty or non-numeric sentinel means "no streak", the lesson
-`sp-node-serving-probe`'s `first-run` sentinel paid for.
+`sp-node-serving-probe`'s `first-run` sentinel paid for. A sentinel that cannot
+be *written* is the safe direction — the window never completes, so the seed
+never creates a swarm — but it is also a state nothing else explains, so the
+published `reason` says so rather than leaving the node in `attempting` for the
+rest of its life with no cause named.
 
 **`swarm_db.bootstrap_before` is mandatory on a declared seed**, and parsed on
 every self-assembly node so a typo in a field the template renders identically

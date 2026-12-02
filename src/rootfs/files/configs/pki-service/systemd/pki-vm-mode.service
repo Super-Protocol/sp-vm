@@ -29,12 +29,22 @@ RemainAfterExit=yes
 # independent chances to see a peer that came back. Raising the timeout to fit
 # one long sleep instead would hand every node, self-assembling or not, a
 # 14-minute boot gate.
+#
+# --retry-exit-code 75 below is what keeps that wait from reading as an
+# incident. Without it the runner treats every non-zero code alike, so the
+# ten minutes an ordinary fresh deployment spends waiting would publish
+# state=failed/exit-75 in this unit's GATE record and print the full failure
+# block - including "/etc/swarm/swarm-vm-mode is unset" - on a console that is
+# the only diagnostic channel a -release guest has. With the flag the record
+# stays `attempting`/`retry-pending`, the console gets one line per attempt,
+# and the exit is still non-zero so the retry loop keeps firing.
 TimeoutStartSec=240
 Restart=on-failure
 RestartSec=30
 ExecStart=/usr/local/bin/sp-boot-attempt.sh \
     --unit pki-vm-mode.service \
     --timeout 180 \
+    --retry-exit-code 75 \
     --action "VM mode detection from /sp/swarm/config.yaml" \
     --impact "/etc/swarm/swarm-vm-mode is unset, so neither pki-cert-init nor" \
     --impact "pki-authority-sync can tell whether this node is a seed or a worker." \
