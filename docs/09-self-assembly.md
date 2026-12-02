@@ -637,6 +637,50 @@ swarm-cloud revision (`8de4e181`):
 | `swarm-cloud-ui` image | amd64 manifest digest | 116.1 MiB |
 | `swarm-gatekeeper` image | amd64 manifest digest | 11.5 MiB |
 
+### The one version the config still has to carry: `tags.services`
+
+The provision plugins are the one artifact that is **not** built into the image
+and does not need to be: the bundles come from
+`super-protocol.github.io/swarm-cloud-services`, a public GitHub Pages site, so
+fetching them needs egress but never a credential. Leave `tags.services` empty
+and the node installs no plugins and provisions nothing, so the one-click
+config must set it — and must pin it, for the same reason the images are pinned:
+`develop` is republished in place, so a config that names it would make the
+version a node runs depend on the day it booted.
+
+**The pinned version is `v0.0.86`** (`swarm-cloud` tag `services-v0.0.86`, cut
+from `b3d24f83`). It is the first immutable services release that carries the
+plugin fix in *Baking is necessary but not sufficient* below; anything earlier
+fails on a credential-free node no matter what the image contains.
+
+So the whole credential-free provider config is:
+
+```yaml
+# /sp/swarm/config.yaml on a one-click node. No github.token, no tags.* other
+# than services, no powerdns_*, and no openresty.yaml beside it.
+tags:
+  services: "v0.0.86"
+
+pki_authority:
+  networkID: "<the cluster's network id>"
+  caDiscovery: peers            # SUP-981
+
+swarm_db:
+  node_name: ""                 # defaults to the hostname
+  peers: ["10.0.0.4", "10.0.0.5", "10.0.0.6"]
+  seed: true                    # on exactly one node — SUP-982
+  bootstrap_before: "<RFC3339>"
+
+base_domain: "example.com"
+swarm_domain: "swarm.example.com"
+pki_domain: "ca.swarm.example.com"
+```
+
+Every other component version comes from `/usr/local/lib/swarm-baked/versions.env`
+in the image, which the measurement covers. Bumping one is therefore an image
+rebuild and a re-signing, not a config edit — that is the cost of the decision,
+and it is the same cost the kernel and OVMF already carry.
+
 ### Baking is necessary but not sufficient
 
 Four of the plugins that consume these images call `podman pull` and treat its

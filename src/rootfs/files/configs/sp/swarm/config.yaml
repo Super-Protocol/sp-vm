@@ -21,7 +21,11 @@ tags:
 
 # tags.services is the one entry with no built-in: the bundles come from a
 # PUBLIC GitHub Pages site, so it needs egress but never a token. A cluster
-# with it empty installs no provision plugins and provisions nothing.
+# with it empty installs no provision plugins and provisions nothing, so it is
+# the one version a credential-free config still has to carry. Pin it rather
+# than naming "develop", which is republished in place: "v0.0.86" is the first
+# immutable release whose plugins can run an image the node did not pull
+# (docs/09-self-assembly.md D4).
 
 
 swarm_db:
