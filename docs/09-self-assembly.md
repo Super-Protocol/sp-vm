@@ -681,6 +681,37 @@ in the image, which the measurement covers. Bumping one is therefore an image
 rebuild and a re-signing, not a config edit — that is the cost of the decision,
 and it is the same cost the kernel and OVMF already carry.
 
+### What the build needs, and what nobody has to issue
+
+The node holds no credential; the build does. It turns out to need **two**, and
+only one of them is a token anyone has to create:
+
+| Credential | Reaches | Who issues it |
+|---|---|---|
+| `github_token` | the three release assets — Contents: Read on **both** `Super-Protocol/swarm-db` and `Super-Protocol/swarm-cloud` | a read-only fine-grained PAT or App token, in the `SWARM_CLOUD_ARTIFACTS_RO` repository secret |
+| `ghcr_token` | the five private `ghcr.io/super-protocol/swarm-cloud` packages | **nobody** — it is the build job's own `GITHUB_TOKEN` |
+
+The second row is the point. A ghcr package can grant **Actions access** to a
+repository (package settings → Manage Actions access → `Super-Protocol/sp-vm`,
+role Read), after which the build's own short-lived `GITHUB_TOKEN` pulls it
+under `permissions: packages: read`. There is no PAT to mint, scope, store or
+rotate for the registry half, and nothing becomes public — the packages stay
+private and only one repository's workflows can read them.
+
+Both go in as BuildKit secrets, written outside the `src` build context, so
+neither reaches a layer or a build arg. `fetch_baked_images.sh` falls back to
+`github_token` when `ghcr_token` is absent, which is the only reason that token
+would ever need `read:packages` — and it would then have to be a **classic**
+PAT, because a fine-grained PAT cannot read ghcr at all.
+
+A credential that is scoped per repository and per permission fails one grant
+at a time, so both fetch scripts attempt every record before giving up and name
+the repository or package and the HTTP status for each failure. The first
+release build of this branch spent two runs to say `exit code: 22` about one of
+three assets; the third run reported the whole picture in 66 seconds. GitHub
+answers a repository a token cannot see with **404**, not 403, so "no read
+grant" and "wrong tag" are the same status and the message says to check both.
+
 ### Baking is necessary but not sufficient
 
 Four of the plugins that consume these images call `podman pull` and treat its

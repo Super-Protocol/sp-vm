@@ -91,6 +91,9 @@ while read -r owner_repo release asset sha256; do
     fi
 
     if ! printf '%s  %s\n' "$sha256" "${OUTPUT_DIR}/${asset}" | sha256sum --check -; then
+        # OUTPUT_DIR is a persistent cache for a local build, so an asset that
+        # failed its pin must not be left where the next run could find it.
+        rm -f "${OUTPUT_DIR}/${asset}"
         note_failure "${asset} does not match its pinned SHA-256"
     fi
 done <<< "$RELEASE_ASSETS"

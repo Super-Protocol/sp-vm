@@ -30,6 +30,14 @@ on:
 jobs:
   build-asset:
     runs-on: ${{ inputs.runs-on }}
+    # contents: write for the release this job creates; packages: read so the
+    # job's own GITHUB_TOKEN can pull the private swarm-cloud images the build
+    # bakes in (SUP-983). Nothing else in the job uses GITHUB_TOKEN - the
+    # release-asset fetches use a PAT and the uploads use their own keys - so
+    # these two are the whole set.
+    permissions:
+      contents: write
+      packages: read
     env:
       S3_BUCKET: "builds-vm"
 
@@ -89,19 +97,36 @@ jobs:
               --buildkitd-flags '--allow-insecure-entitlement security.insecure';
 
       # SUP-983: the private runtime artifacts baked into the image are fetched
-      # inside the build, so the token goes in as a BuildKit secret rather than
-      # a build arg: a secret mount leaves no trace in any layer, and the image
-      # a customer boots carries no credential at all. The token needs `repo`
-      # read on swarm-cloud/swarm-db (release assets) AND `read:packages` for
-      # the private ghcr packages.
-      - name: Write the build token for the baked artifacts
+      # inside the build, so the credentials go in as BuildKit secrets rather
+      # than build args: a secret mount leaves no trace in any layer, and the
+      # image a customer boots carries no credential at all. Both files are
+      # written here, outside the `src` build context, and deleted below.
+      #
+      # They are two credentials because they need two different things, and
+      # only one of them has to be issued by hand:
+      #
+      #   github_token  release assets. Needs Contents: Read on BOTH
+      #                 Super-Protocol/swarm-db and Super-Protocol/swarm-cloud.
+      #                 A fine-grained PAT or GitHub App token is enough.
+      #   ghcr_token    the five private ghcr.io/super-protocol/swarm-cloud
+      #                 packages. Defaults to this job's own GITHUB_TOKEN,
+      #                 which can pull them as soon as each package grants
+      #                 Actions access to this repository - nothing to issue,
+      #                 nothing to rotate. Set SWARM_CLOUD_GHCR_RO to a CLASSIC
+      #                 PAT with read:packages only if that is not possible; a
+      #                 fine-grained PAT cannot read ghcr at all.
+      - name: Write the build credentials for the baked artifacts
         env:
           BAKED_ARTIFACTS_TOKEN: ${{ secrets.SWARM_CLOUD_ARTIFACTS_RO || secrets.SWARM_CLOUD_SWARM_DB_REPO_RO }}
+          BAKED_GHCR_TOKEN: ${{ secrets.SWARM_CLOUD_GHCR_RO || github.token }}
         run: |
           set -eu
           test -n "$BAKED_ARTIFACTS_TOKEN"
+          test -n "$BAKED_GHCR_TOKEN"
           install -m 600 /dev/null github_token
           printf '%s' "$BAKED_ARTIFACTS_TOKEN" > github_token
+          install -m 600 /dev/null ghcr_token
+          printf '%s' "$BAKED_GHCR_TOKEN" > ghcr_token
 
       - name: Build sp-vm image
         run: |
@@ -110,15 +135,16 @@ jobs:
               --allow security.insecure \
               --build-context swarm_db_schema=./swarm-db-schema \
               --secret "id=github_token,src=github_token" \
+              --secret "id=ghcr_token,src=ghcr_token" \
               src \
               --output type=local,dest=./out \
               --build-arg "SP_VM_IMAGE_VERSION=$SP_VM_IMAGE_VERSION" \
               --build-arg "SP_VM_BUILD_TYPE=${{ inputs.build-type }}" \
               --build-arg "S3_BUCKET=$S3_BUCKET";
 
-      - name: Drop the build token
+      - name: Drop the build credentials
         if: always()
-        run: rm -f github_token
+        run: rm -f github_token ghcr_token
 
       - name: Publish Reference Values (CoRIM)
         uses: ./.github/actions/reference-values

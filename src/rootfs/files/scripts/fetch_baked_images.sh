@@ -15,28 +15,48 @@
 # Like fetch_private_releases.sh, every image is attempted before the script
 # gives up: ghcr grants are per package, and learning about one missing grant
 # per build is an hour per grant.
+#
+# The registry credential is separate from the release-asset one, because the
+# cheapest way to read these packages is not a token anyone has to issue: each
+# package can grant Actions access to Super-Protocol/sp-vm, after which the
+# build's own short-lived GITHUB_TOKEN can pull them - nothing to rotate and
+# nothing to leak. GHCR_TOKEN_FILE carries that. When it is absent the
+# release-asset token is used instead, which then has to be a CLASSIC PAT with
+# read:packages, since a fine-grained PAT cannot read ghcr at all.
 
 set -euo pipefail
 
 BUILDROOT="${BUILDROOT:-/buildroot}"
 TOKEN_FILE="${TOKEN_FILE:-/run/secrets/github_token}"
+GHCR_TOKEN_FILE="${GHCR_TOKEN_FILE:-/run/secrets/ghcr_token}"
 OUTPUT_DIR="${OUTPUT_DIR:-/images}"
 
 # shellcheck source=baked_artifacts.sh
 source "$BUILDROOT/files/scripts/baked_artifacts.sh"
 
-[ -s "$TOKEN_FILE" ] \
-    || { echo "no build token at $TOKEN_FILE: pass --secret id=github_token" >&2; exit 1; }
+if [ -s "$GHCR_TOKEN_FILE" ]; then
+    registry_token_file="$GHCR_TOKEN_FILE"
+    registry_token_source="the build job's own GITHUB_TOKEN"
+elif [ -s "$TOKEN_FILE" ]; then
+    registry_token_file="$TOKEN_FILE"
+    registry_token_source="the release-asset build token"
+else
+    echo "no registry token: pass --secret id=ghcr_token (preferred) or --secret id=github_token" >&2
+    exit 1
+fi
 
 mkdir -p "$OUTPUT_DIR"
 authfile="$(mktemp)"
 trap 'rm -f "$authfile"' EXIT
 
-# ghcr accepts any username with a token as the password; a failure here is the
-# token, not a package grant, so it is worth separating from the copies below.
-if ! tr -d '\r\n' < "$TOKEN_FILE" \
+# ghcr accepts any username with the token as the password, and it validates
+# only the token - not what the token may read. So a login that succeeds says
+# nothing about package access, and the per-image failures below are where a
+# missing grant actually shows up.
+echo "logging in to ghcr.io with ${registry_token_source}"
+if ! tr -d '\r\n' < "$registry_token_file" \
         | skopeo login --authfile "$authfile" --username oauth2 --password-stdin ghcr.io; then
-    echo "skopeo could not log in to ghcr.io: the build token is invalid or expired" >&2
+    echo "skopeo could not log in to ghcr.io: ${registry_token_source} is invalid or expired" >&2
     exit 1
 fi
 
@@ -53,10 +73,10 @@ while read -r name digest; do
         continue
     fi
     rm -f "${OUTPUT_DIR}/${name}.tar"
-    # A package the token cannot read answers 403 on the token exchange, which
-    # skopeo reports as unauthorized - indistinguishable from a package that
-    # does not exist, so name both.
-    failures+=("${name}: the build token has no read:packages grant on ${SWARM_IMAGE_REPOSITORY}/${name}, or that digest is not in the package")
+    # A package the credential cannot read answers 403 on the token exchange,
+    # which skopeo reports as unauthorized - indistinguishable from a package
+    # that does not exist, so name both.
+    failures+=("${SWARM_IMAGE_REPOSITORY}/${name}: not readable by ${registry_token_source}, or ${digest} is not in that package")
     echo "FAILED: ${failures[-1]}" >&2
 done <<< "$BAKED_IMAGES"
 
@@ -65,7 +85,11 @@ if [ "${#failures[@]}" -gt 0 ]; then
     echo "${#failures[@]} baked container image(s) could not be copied:" >&2
     printf '  - %s\n' "${failures[@]}" >&2
     echo >&2
-    echo "The build token needs read:packages on EVERY package above." >&2
+    echo "EVERY package above has to be readable. Either grant each one Actions" >&2
+    echo "access to this repository (package settings -> Manage Actions access" >&2
+    echo "-> add Super-Protocol/sp-vm with role Read), which is what lets the" >&2
+    echo "job's own GITHUB_TOKEN pull it, or supply a CLASSIC PAT with" >&2
+    echo "read:packages - a fine-grained PAT cannot read ghcr." >&2
     exit 1
 fi
 

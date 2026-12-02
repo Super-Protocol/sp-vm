@@ -154,7 +154,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
 ADD rootfs/files/scripts/fetch_baked_images.sh /buildroot/files/scripts/
+# ghcr_token is optional: when the five packages grant Actions access to this
+# repository, CI passes the job's own GITHUB_TOKEN here and no PAT needs
+# read:packages at all. Absent, the script falls back to github_token, which
+# then has to be a classic PAT.
 RUN --mount=type=secret,id=github_token,required=true \
+    --mount=type=secret,id=ghcr_token,required=false \
     bash /buildroot/files/scripts/fetch_baked_images.sh
 
 FROM scratch AS swarm_baked_images
