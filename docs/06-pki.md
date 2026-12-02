@@ -53,9 +53,15 @@ created only by the server:
 | `1.3.6.1.3.8888.1.6` | Empty extension added by the server to mark successful attestation. |
 | `0.6.9.42.840.113741.1337.6` | Serialized CPU TEE evidence. |
 | `1.3.6.1.3.8888.4` | Root CA network type; contains `trusted` for a trusted network. |
+| `1.3.6.1.3.8888.5` | Root CA swarm `networkID`; written by `generate-chain` when the chain config sets it. Required on a root obtained through CA discovery, optional on a pinned one. |
 
 A client cannot supply or replace these system extensions. The PKI Authority
 creates their values exclusively from the verified challenge.
+
+The last two rows are the exception: `1.3.6.1.3.8888.4` and
+`1.3.6.1.3.8888.5` live on the root CA, not on a VM certificate, and are
+written once by `generate-chain` from the chain configuration rather than by
+the Authority at enrollment.
 
 ## Evidence in the Certificate
 
