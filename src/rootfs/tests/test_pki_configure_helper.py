@@ -19,6 +19,9 @@ Run with: python3 -m unittest discover -s src/rootfs/tests -p 'test_*.py'
 
 import copy
 import importlib.util
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +29,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2]
 HELPER = SRC / "rootfs/files/configs/pki-service/scripts/pki_configure_helper.py"
 TEMPLATE_PATH = SRC / "rootfs/files/configs/pki-service/conf/cert-gen-config-template.yaml"
+CLUSTER_CONFIG_TOOL = SRC.parent / "scripts/azure/cluster_config.py"
 
 _spec = importlib.util.spec_from_file_location("pki_configure_helper", HELPER)
 helper = importlib.util.module_from_spec(_spec)
@@ -389,6 +393,517 @@ class ReadNvtrustTest(unittest.TestCase):
         patched = helper.patch_template(template, "untrusted", {"verifier": "nras"})
         self.assertEqual(patched["nvtrust"], {"verifier": "nras"})
         self.assertEqual(patched["certificates"][0]["networkType"], "untrusted")
+
+
+# --- SUP-981: the self-assembly gate ----------------------------------------
+#
+# The compatibility claim of docs/09-self-assembly.md D6 rests on one property:
+# `pki_authority.caDiscovery` is the ONLY thing that can divert
+# detect_swarm_pki_state, and it exists in no config in use. Everything below
+# tests that property from both sides - the new fields never divert the
+# decision while the gate is absent, and the gate never coexists with the
+# legacy surface.
+
+SELF_ASSEMBLY_PEERS = ["10.0.0.4:7946", "10.0.0.5:7946", "10.0.0.6:7946"]
+
+# Every row of DetectSwarmPkiState above, as data. Each is re-run twice: as the
+# config that exists today, and with the three self-assembly fields present but
+# the gate absent - the shape a stray template value, a half-finished edit or a
+# copied Azure config produces. A row whose outcome moved between the two would
+# mean a legacy node's mode can be changed by a field it is not supposed to
+# read at all.
+GATE_ABSENCE_TABLE = (
+    ("no peer info, bootstrap declared", {"bootstrap": True}, "init"),
+    ("no peer info, no declaration", {}, "init"),
+    ("no peer info, bootstrap refused", {"bootstrap": False}, "Refusing to create a swarm"),
+    ("full peer info", FULL_PEER_INFO, "normal"),
+    ("full peer info, bootstrap declared", {"bootstrap": True, **FULL_PEER_INFO}, "normal"),
+    ("full peer info, bootstrap refused", {"bootstrap": False, **FULL_PEER_INFO}, "normal"),
+    ("join addresses only", {"join": ["10.0.0.10:7946"]}, "either all empty"),
+    ("ca only", {"ca": CA}, "either all empty"),
+    ("servers only", {"servers": ["10.0.0.10:9443"]}, "either all empty"),
+    ("no servers", {"join": ["10.0.0.10:7946"], "ca": CA}, "either all empty"),
+    ("no ca", {"join": ["10.0.0.10:7946"], "servers": ["10.0.0.10:9443"]}, "either all empty"),
+    ("non-boolean bootstrap", {"bootstrap": "yes"}, "swarm_db.bootstrap"),
+)
+
+
+def with_self_assembly_fields(data: dict) -> dict:
+    """The new fields, without the gate that makes them mean anything."""
+    patched = copy.deepcopy(data)
+    patched["swarm_db"]["peers"] = list(SELF_ASSEMBLY_PEERS)
+    patched["swarm_db"]["seed"] = True
+    patched["swarm_db"]["bootstrap_before"] = "2026-12-02T16:35:00Z"
+    return patched
+
+
+def self_assembly_config(
+    *,
+    peers=SELF_ASSEMBLY_PEERS,
+    discovery="peers",
+    network_id="swarm-9f1c0c5e",
+    advertise=None,
+    extra_swarm_db=None,
+    extra_pki=None,
+) -> dict:
+    swarm_db = {"node_name": "node-1"}
+    if peers is not None:
+        swarm_db["peers"] = peers
+    if advertise is not None:
+        swarm_db["advertise_addr"] = advertise
+    swarm_db.update(extra_swarm_db or {})
+    pki_authority = {}
+    if network_id is not None:
+        pki_authority["networkID"] = network_id
+    if discovery is not None:
+        pki_authority["caDiscovery"] = discovery
+    pki_authority.update(extra_pki or {})
+    return {"swarm_db": swarm_db, "pki_authority": pki_authority}
+
+
+class GateAbsenceTable(unittest.TestCase):
+    def test_every_legacy_row_is_unchanged_by_the_new_fields(self):
+        for name, fields, expected in GATE_ABSENCE_TABLE:
+            base = config(**fields)
+            for variant, data in (
+                ("as rendered today", base),
+                ("with the new fields and no gate", with_self_assembly_fields(base)),
+            ):
+                with self.subTest(row=name, variant=variant):
+                    if expected in ("init", "normal"):
+                        self.assertEqual(helper.detect_swarm_pki_state(data), expected)
+                    else:
+                        with self.assertRaises(ValueError) as caught:
+                            helper.detect_swarm_pki_state(data)
+                        self.assertIn(expected, str(caught.exception))
+
+    def test_the_table_mirrors_the_legacy_suite(self):
+        # A tripwire on the mirror, not an equivalence proof. The legacy suite
+        # has one method per row except test_partial_peer_info_is_an_error,
+        # which is five rows in one, and its two structural rows (a missing
+        # section, a non-mapping section) have no self-assembly variant to
+        # speak of. A row added there without a row here would be a legacy
+        # shape nothing proves the gate leaves alone, so both counts have to be
+        # updated deliberately.
+        legacy_methods = [
+            name for name in dir(DetectSwarmPkiState) if name.startswith("test_")
+        ]
+        self.assertEqual(len(legacy_methods), 10)
+        self.assertEqual(len(GATE_ABSENCE_TABLE), 12)
+
+
+class SelfAssemblyGate(unittest.TestCase):
+    def test_the_gate_enrols_and_discovers(self):
+        self.assertEqual(
+            helper.detect_swarm_pki_state(self_assembly_config()), "normal"
+        )
+
+    def test_a_single_peer_is_enough(self):
+        self.assertEqual(
+            helper.detect_swarm_pki_state(
+                self_assembly_config(peers=["10.0.0.4:7946"])
+            ),
+            "normal",
+        )
+
+    def test_the_seed_rule_is_not_in_this_issue(self):
+        # SUP-982 is the only thing that may return init on this branch; until
+        # it lands, a declared seed still enrols.
+        self.assertEqual(
+            helper.detect_swarm_pki_state(
+                self_assembly_config(extra_swarm_db={"seed": True})
+            ),
+            "normal",
+        )
+
+    def test_peers_are_required(self):
+        for peers in (None, []):
+            with self.subTest(peers=peers):
+                with self.assertRaises(ValueError) as caught:
+                    helper.detect_swarm_pki_state(self_assembly_config(peers=peers))
+                self.assertIn("swarm_db.peers", str(caught.exception))
+
+    def test_peers_must_be_a_list_of_non_empty_strings(self):
+        for peers in ("10.0.0.4:7946", [""], ["  "], [10]):
+            with self.subTest(peers=peers):
+                with self.assertRaises(ValueError) as caught:
+                    helper.detect_swarm_pki_state(self_assembly_config(peers=peers))
+                self.assertIn("swarm_db.peers", str(caught.exception))
+
+    def test_the_network_id_is_required(self):
+        # With no pinned bundle it is the only thing tying a discovered root to
+        # this swarm, so a node without one could not refuse a foreign root.
+        for network_id in (None, "", "   "):
+            with self.subTest(network_id=network_id):
+                with self.assertRaises(ValueError) as caught:
+                    helper.detect_swarm_pki_state(
+                        self_assembly_config(network_id=network_id)
+                    )
+                self.assertIn("pki_authority.networkID", str(caught.exception))
+
+    def test_the_gate_names_its_source(self):
+        for discovery in ("", "dns", "true", True, 1, ["peers"]):
+            with self.subTest(discovery=discovery):
+                with self.assertRaises(ValueError) as caught:
+                    helper.detect_swarm_pki_state(
+                        self_assembly_config(discovery=discovery)
+                    )
+                self.assertIn("pki_authority.caDiscovery", str(caught.exception))
+
+    def test_a_null_gate_is_an_absent_gate(self):
+        data = self_assembly_config(discovery=None)
+        data["pki_authority"]["caDiscovery"] = None
+        data["swarm_db"]["bootstrap"] = True
+        self.assertEqual(helper.detect_swarm_pki_state(data), "init")
+
+    def test_a_surrounding_whitespace_gate_is_accepted(self):
+        self.assertEqual(
+            helper.detect_swarm_pki_state(self_assembly_config(discovery=" peers ")),
+            "normal",
+        )
+
+    def test_a_config_carrying_both_surfaces_is_rejected(self):
+        for name, swarm_db, pki in (
+            ("join addresses", {"join_addresses": ["10.0.0.10:7946"]}, {}),
+            ("bootstrap true", {"bootstrap": True}, {}),
+            ("bootstrap false", {"bootstrap": False}, {}),
+            ("ca bundle", {}, {"caBundle": CA}),
+            ("servers", {}, {"servers": ["10.0.0.10:9443"]}),
+        ):
+            with self.subTest(legacy=name):
+                with self.assertRaises(ValueError) as caught:
+                    helper.detect_swarm_pki_state(
+                        self_assembly_config(extra_swarm_db=swarm_db, extra_pki=pki)
+                    )
+                message = str(caught.exception)
+                self.assertIn("cannot be combined with", message)
+
+    def test_every_legacy_field_is_named_when_several_conflict(self):
+        with self.assertRaises(ValueError) as caught:
+            helper.detect_swarm_pki_state(
+                self_assembly_config(
+                    extra_swarm_db={"join_addresses": ["10.0.0.10:7946"], "bootstrap": False},
+                    extra_pki={"caBundle": CA, "servers": ["10.0.0.10:9443"]},
+                )
+            )
+        message = str(caught.exception)
+        for field in (
+            "swarm_db.join_addresses",
+            "pki_authority.caBundle",
+            "pki_authority.servers",
+            "swarm_db.bootstrap",
+        ):
+            self.assertIn(field, message)
+
+    def test_empty_legacy_fields_do_not_conflict(self):
+        # A renderer that writes the keys and leaves them empty means "absent",
+        # which is the one shape a mixed config must still accept.
+        self.assertEqual(
+            helper.detect_swarm_pki_state(
+                self_assembly_config(
+                    extra_swarm_db={"join_addresses": []},
+                    extra_pki={"caBundle": "", "servers": []},
+                )
+            ),
+            "normal",
+        )
+
+
+class SelfAssemblySyncClientConfig(unittest.TestCase):
+    def rendered(self, **kwargs) -> dict:
+        return helper.build_sync_client_pki_authority(self_assembly_config(**kwargs))
+
+    def test_peers_become_pki_servers_on_the_sync_client_port(self):
+        self.assertEqual(
+            self.rendered()["pki_authority"],
+            {
+                "networkID": "swarm-9f1c0c5e",
+                "caDiscovery": "peers",
+                "servers": [
+                    "10.0.0.4:9443",
+                    "10.0.0.5:9443",
+                    "10.0.0.6:9443",
+                ],
+            },
+        )
+
+    def test_no_ca_bundle_is_rendered(self):
+        rendered = self.rendered(extra_pki={"caBundle": ""})["pki_authority"]
+        self.assertNotIn("caBundle", rendered)
+        self.assertEqual(rendered["caDiscovery"], "peers")
+
+    def test_this_node_is_dropped_from_its_own_peer_list(self):
+        self.assertEqual(
+            self.rendered(advertise="10.0.0.5")["pki_authority"]["servers"],
+            ["10.0.0.4:9443", "10.0.0.6:9443"],
+        )
+
+    def test_the_node_is_dropped_whatever_port_the_two_sides_name(self):
+        self.assertEqual(
+            self.rendered(advertise="10.0.0.5:7946")["pki_authority"]["servers"],
+            ["10.0.0.4:9443", "10.0.0.6:9443"],
+        )
+
+    def test_an_unknown_own_address_leaves_the_list_whole(self):
+        # Harmless by construction: a node that asks itself gets a refused
+        # connection, which discovery counts as silence.
+        for advertise in (None, "", "   ", "203.0.113.17"):
+            with self.subTest(advertise=advertise):
+                self.assertEqual(
+                    len(self.rendered(advertise=advertise)["pki_authority"]["servers"]),
+                    3,
+                )
+
+    def test_duplicate_peers_are_rendered_once(self):
+        self.assertEqual(
+            self.rendered(
+                peers=["10.0.0.4:7946", "10.0.0.4:9443", "10.0.0.5:7946"]
+            )["pki_authority"]["servers"],
+            ["10.0.0.4:9443", "10.0.0.5:9443"],
+        )
+
+    def test_ipv6_peers_are_bracketed(self):
+        self.assertEqual(
+            self.rendered(
+                peers=["[2001:db8::4]:7946", "2001:db8::5"],
+                advertise="[2001:db8::5]:7946",
+            )["pki_authority"]["servers"],
+            ["[2001:db8::4]:9443"],
+        )
+
+    def test_nvtrust_still_reaches_the_sync_client(self):
+        data = self_assembly_config()
+        data["nvtrust"] = {"verifier": "proxy", "rimUrl": "https://rim", "ocspUrl": "https://ocsp", "timeout": 1}
+        self.assertEqual(
+            helper.build_sync_client_pki_authority(data)["nvtrust"],
+            {"verifier": "proxy", "rimUrl": "https://rim", "ocspUrl": "https://ocsp"},
+        )
+
+    def test_the_rendered_file_is_what_the_sync_client_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.yaml"
+            output_path = Path(tmp) / "sync-client-config.yaml"
+            config_path.write_text(
+                yaml.dump(self_assembly_config(advertise="10.0.0.5")), encoding="utf-8"
+            )
+            self.assertEqual(
+                helper.run_configure_sync_client(config_path, output_path), 0
+            )
+            self.assertEqual(
+                output_path.read_text(encoding="utf-8"),
+                "pki_authority:\n"
+                "  caDiscovery: peers\n"
+                "  networkID: swarm-9f1c0c5e\n"
+                "  servers:\n"
+                "  - 10.0.0.4:9443\n"
+                "  - 10.0.0.6:9443\n",
+            )
+
+
+class LegacySyncClientConfigIsByteIdentical(unittest.TestCase):
+    """The orchestrator path's rendered sync-client config, byte for byte.
+
+    D6 claims `cluster.sh` is unchanged by construction. This is the claim's
+    other half: not just that the mode decision is the same, but that the file
+    the sync client actually reads is the same string it was before the gate
+    existed. A diff here is a change to every cluster.sh, OpenStack, GCP and
+    bare-metal swarm.
+    """
+
+    def test_a_join_config_renders_the_same_bytes(self):
+        data = config(**FULL_PEER_INFO)
+        data["swarm_db"]["advertise_addr"] = "10.0.0.11"
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.yaml"
+            output_path = Path(tmp) / "sync-client-config.yaml"
+            config_path.write_text(yaml.dump(data), encoding="utf-8")
+            self.assertEqual(
+                helper.run_configure_sync_client(config_path, output_path), 0
+            )
+            self.assertEqual(
+                output_path.read_text(encoding="utf-8"),
+                "pki_authority:\n"
+                "  caBundle: |\n"
+                "    -----BEGIN CERTIFICATE-----\n"
+                "    MIIB\n"
+                "    -----END CERTIFICATE-----\n"
+                "  networkID: swarm\n"
+                "  servers:\n"
+                "  - 10.0.0.10:9443\n",
+            )
+
+    def test_the_real_cluster_sh_renderer_produces_that_config(self):
+        # Run the orchestrator's own renderer, so the shape above cannot drift
+        # away from what cluster.sh writes.
+        template = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(template, ignore_errors=True))
+        (template / "swarm").mkdir(parents=True)
+        (template / "swarm" / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "swarm_db": {"node_name": "", "advertise_addr": "", "join_addresses": []},
+                    "pki_authority": {"networkID": "swarm"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ca_file = template / "ca.pem"
+        ca_file.write_text(CA.strip(), encoding="utf-8")
+        out = template / "rendered"
+        subprocess.run(
+            [
+                sys.executable, str(CLUSTER_CONFIG_TOOL), "render",
+                "--template", str(template), "--out", str(out),
+                "--node-name", "node-1", "--role", "join",
+                "--peer", "10.0.0.10", "--ca", str(ca_file),
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        rendered = yaml.safe_load(
+            (out / "swarm" / "config.yaml").read_text(encoding="utf-8")
+        )
+
+        self.assertNotIn("caDiscovery", rendered["pki_authority"])
+        self.assertNotIn("peers", rendered["swarm_db"])
+        self.assertEqual(helper.detect_swarm_pki_state(rendered), "normal")
+        self.assertEqual(
+            helper.build_sync_client_pki_authority(rendered)["pki_authority"]["servers"],
+            ["10.0.0.10:9443"],
+        )
+
+
+class RootNetworkIdRendering(unittest.TestCase):
+    """The seed's own root must carry the networkID its joiners look for.
+
+    Without it a self-assembly seed creates a root with no extension, and every
+    node that discovers that root refuses it - the deployment never assembles,
+    and the only symptom is `ca-discovery-root-mismatch` on every joiner.
+    """
+
+    def test_every_root_of_the_shipped_template_gets_the_network_id(self):
+        patched = helper.patch_template(
+            _template(), "trusted", None, "swarm-9f1c0c5e"
+        )
+        roots = [c for c in patched["certificates"] if c["certRole"] == "root"]
+        self.assertEqual(len(roots), 2)
+        for cert in roots:
+            with self.subTest(cert=cert["id"]):
+                self.assertEqual(cert["networkID"], "swarm-9f1c0c5e")
+
+    def test_only_roots_get_it(self):
+        # Only the root is the swarm anchor, and only the root is what a
+        # discovering node verifies.
+        patched = helper.patch_template(
+            _template(), "trusted", None, "swarm-9f1c0c5e"
+        )
+        for cert in patched["certificates"]:
+            if cert["certRole"] == "root":
+                continue
+            with self.subTest(cert=cert["id"]):
+                self.assertNotIn("networkID", cert)
+
+    def test_no_declared_network_id_renders_no_extension(self):
+        patched = helper.patch_template(_template(), "trusted", None, None)
+        for cert in patched["certificates"]:
+            with self.subTest(cert=cert["id"]):
+                self.assertNotIn("networkID", cert)
+
+    def test_a_template_value_is_never_trusted(self):
+        # The rendered root's networkID is what config.yaml says or nothing:
+        # a value baked into the image's template would otherwise become the
+        # swarm identity of every node built from that image.
+        template = _template()
+        for cert in template["certificates"]:
+            cert["networkID"] = "from-the-template"
+        patched = helper.patch_template(template, "trusted", None, None)
+        for cert in patched["certificates"]:
+            if cert["certRole"] != "root":
+                continue
+            with self.subTest(cert=cert["id"]):
+                self.assertNotIn("networkID", cert)
+
+    def test_the_rendered_value_is_the_trimmed_config_value(self):
+        # The verifier trims the extension value it reads back, so an
+        # untrimmed one would produce a root no discovering node can match.
+        self.assertEqual(
+            helper.read_network_id({"networkID": "  swarm-9f1c0c5e \n"}, required=True),
+            "swarm-9f1c0c5e",
+        )
+        patched = helper.patch_template(
+            _template(), "trusted", None, "swarm-9f1c0c5e"
+        )
+        root = next(c for c in patched["certificates"] if c["certRole"] == "root")
+        self.assertEqual(root["networkID"], root["networkID"].strip())
+
+    def test_an_untrimmed_rendered_value_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            helper.patch_template(
+                {"certificates": [{"id": "root_basic", "certRole": "root", "certParams": {}}]},
+                "trusted",
+                None,
+                " padded ",
+            )
+        self.assertIn("pki_authority.networkID", str(caught.exception))
+
+    def test_a_non_string_network_id_is_rejected(self):
+        for value in (7, True, ["swarm"]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    helper.read_network_id({"networkID": value}, required=False)
+
+    def test_run_configure_renders_the_declared_network_id(self):
+        self.assertEqual(
+            self._run_configure(self_assembly_config())["networkID"],
+            "swarm-9f1c0c5e",
+        )
+
+    def test_run_configure_renders_it_for_the_orchestrator_path_too(self):
+        # A pinned-bundle swarm is verified without the extension being looked
+        # at, so rendering it costs nothing - and leaves the swarm
+        # discoverable later.
+        self.assertEqual(
+            self._run_configure(config(**FULL_PEER_INFO))["networkID"], "swarm"
+        )
+
+    def test_run_configure_without_a_declared_network_id_renders_none(self):
+        data = config(bootstrap=True)
+        data["pki_authority"].pop("networkID")
+        self.assertNotIn("networkID", self._run_configure(data))
+
+    def test_run_configure_refuses_a_gated_config_without_one(self):
+        data = self_assembly_config(network_id=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._configure(tmp, data), 1)
+
+    def _configure(self, tmp: str, swarm_config: dict) -> int:
+        swarm_config_path = Path(tmp) / "config.yaml"
+        swarm_config_path.write_text(yaml.dump(swarm_config), encoding="utf-8")
+        template_path = Path(tmp) / "template.yaml"
+        template_path.write_text(TEMPLATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        self.output_path = Path(tmp) / "cert-gen-config.yaml"
+
+        original_detect = helper.detect_network_type
+        original_generate = helper.generate_swarm_key
+        original_path = helper.Path
+        helper.detect_network_type = lambda: "trusted"
+        helper.generate_swarm_key = lambda *args, **kwargs: None
+        # run_configure reads the swarm config from the one absolute path the
+        # guest has; point it at this test's copy.
+        helper.Path = lambda value=None: (
+            swarm_config_path if value == "/sp/swarm/config.yaml" else original_path(value)
+        )
+        try:
+            return helper.run_configure(template_path, self.output_path)
+        finally:
+            helper.detect_network_type = original_detect
+            helper.generate_swarm_key = original_generate
+            helper.Path = original_path
+
+    def _run_configure(self, swarm_config: dict) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._configure(tmp, swarm_config), 0)
+            rendered = yaml.safe_load(self.output_path.read_text(encoding="utf-8"))
+        return next(c for c in rendered["certificates"] if c["certRole"] == "root")
 
 
 if __name__ == "__main__":

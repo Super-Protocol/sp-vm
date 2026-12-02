@@ -348,14 +348,50 @@ def load_swarm_config(config_path: Path) -> dict:
     return config_data
 
 
-def patch_template(template: dict, network_type: str, nvtrust: dict | None = None) -> dict:
+def patch_template(
+    template: dict,
+    network_type: str,
+    nvtrust: dict | None = None,
+    network_id: str | None = None,
+) -> dict:
+    """Render the host's facts into the generate-chain template.
+
+    `network_id` writes the SUP-980 `networkID` extension into every root. A
+    self-assembly seed MUST carry it: a joiner that discovered its anchor
+    refuses a root that does not claim its own swarm, so a seed whose root has
+    no extension strands the whole deployment. It is rendered on every provider
+    for which the config declares a networkID, which costs a pinned-bundle
+    swarm nothing - a pinned root is verified without the extension being
+    looked at - and leaves any such swarm discoverable later.
+
+    A template value is never trusted: the key is removed when the config
+    declares no networkID, so the rendered root's networkID is exactly what
+    /sp/swarm/config.yaml says or nothing at all.
+    """
     certificates = template.get("certificates")
     if not isinstance(certificates, list):
         raise ValueError("Invalid template: 'certificates' must be a list")
 
+    # The verifier trims the extension value it reads back, so a value rendered
+    # with padding would produce a root no discovering node can match - its
+    # extension would differ from the networkID every joiner compares it
+    # against. read_network_id trims; this asserts that nothing between it and
+    # here reintroduced padding.
+    if network_id is not None and network_id != network_id.strip():
+        raise ValueError(
+            f"Invalid config: 'pki_authority.networkID' is rendered as "
+            f"'{network_id}' but the root extension would be read back as "
+            f"'{network_id.strip()}'"
+        )
+
     for cert in certificates:
-        if isinstance(cert, dict) and cert.get("certRole") == "root":
-            cert["networkType"] = network_type
+        if not isinstance(cert, dict) or cert.get("certRole") != "root":
+            continue
+        cert["networkType"] = network_type
+        if network_id is None:
+            cert.pop("networkID", None)
+        else:
+            cert["networkID"] = network_id
 
     if nvtrust is None:
         template.pop("nvtrust", None)
@@ -451,6 +487,106 @@ def read_optional_bool(value, field_name: str) -> bool | None:
     raise ValueError(f"Invalid config: '{field_name}' must be a boolean or null")
 
 
+CA_DISCOVERY_PEERS = "peers"
+
+# Fields that only a self-assembly config carries, and fields only a legacy one
+# carries. A config that mixes the two surfaces is rejected rather than
+# reconciled: the legacy fields answer "which swarm has the operator already
+# built", the new ones "which nodes was this deployment created with", and
+# guessing which of two contradictory answers to honour is how a cluster forks.
+_LEGACY_PEER_FIELDS = (
+    ("swarm_db", "join_addresses", list),
+    ("pki_authority", "caBundle", str),
+    ("pki_authority", "servers", list),
+)
+
+
+def read_ca_discovery(pki_authority: dict) -> str | None:
+    """Return the CA discovery source, or None when the gate is absent.
+
+    The gate NAMES its source rather than being a boolean, so a future source
+    can be added without overloading a flag - and so a typo is an error instead
+    of a truthy value.
+    """
+    value = pki_authority.get("caDiscovery")
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.strip() != CA_DISCOVERY_PEERS:
+        raise ValueError(
+            "Invalid config: 'pki_authority.caDiscovery' must be "
+            f"'{CA_DISCOVERY_PEERS}' or null"
+        )
+    return CA_DISCOVERY_PEERS
+
+
+def read_network_id(pki_authority: dict, *, required: bool) -> str | None:
+    """The swarm's network ID, trimmed.
+
+    Trimmed because the root certificate verifier trims the extension value it
+    reads back (tee-pki root-certificate-verifier.ts), so an untrimmed value
+    here would render a root no discovering node could match.
+    """
+    value = pki_authority.get("networkID")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise ValueError(
+                "Invalid config: 'pki_authority.networkID' must be a non-empty string"
+            )
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            "Invalid config: 'pki_authority.networkID' must be a string or null"
+        )
+    return value.strip()
+
+
+def detect_self_assembly_state(swarm_db: dict, pki_authority: dict) -> str:
+    """The vm-mode decision for a self-assembling deployment (SUP-981).
+
+    A node here knows its whole deployment up front - every peer, including
+    itself - and no orchestrator will ever hand it a CA, so it discovers the
+    trust anchor from its peers instead of being given one. The legacy fields
+    cannot appear: see _LEGACY_PEER_FIELDS.
+
+    Returns `normal` for every node in this issue. SUP-982 adds the seed rule,
+    which is the only thing that can return `init` on this branch.
+    """
+    peers = read_string_list(swarm_db.get("peers"), "swarm_db.peers")
+    if not peers:
+        raise ValueError(
+            "Invalid config: 'pki_authority.caDiscovery' is set, so "
+            "'swarm_db.peers' must list every node of this deployment, "
+            "including this one"
+        )
+
+    # Required here and nowhere else: with no pinned bundle, the networkID
+    # extension in the discovered root is all that ties that root to this
+    # swarm (docs/09-self-assembly.md, D2).
+    read_network_id(pki_authority, required=True)
+
+    conflicting = []
+    for section_name, field, value_type in _LEGACY_PEER_FIELDS:
+        section = swarm_db if section_name == "swarm_db" else pki_authority
+        field_name = f"{section_name}.{field}"
+        if has_non_empty_value(section.get(field), field_name, value_type):
+            conflicting.append(field_name)
+    if read_optional_bool(swarm_db.get("bootstrap"), "swarm_db.bootstrap") is not None:
+        conflicting.append("swarm_db.bootstrap")
+
+    if conflicting:
+        raise ValueError(
+            "Inconsistent /sp/swarm/config.yaml: 'pki_authority.caDiscovery' "
+            "cannot be combined with " + ", ".join(f"'{name}'" for name in conflicting)
+        )
+
+    log(
+        "INFO",
+        f"'pki_authority.caDiscovery: {CA_DISCOVERY_PEERS}' is set with {len(peers)} "
+        "peer(s): enrolling in 'normal' mode and discovering the CA from them",
+    )
+    return "normal"
+
+
 def detect_swarm_pki_state(config_data: dict) -> str:
     """Decide whether this boot creates a swarm or enrols into an existing one.
 
@@ -473,6 +609,15 @@ def detect_swarm_pki_state(config_data: dict) -> str:
     pki_authority = pki_authority or {}
     if not isinstance(pki_authority, dict):
         raise ValueError("Invalid config: 'pki_authority' must be a mapping")
+
+    # SUP-981: the one key that can divert this function. It is absent from
+    # every config cluster.sh, OpenStack, GCP and bare metal render, so all of
+    # them fall through to the body below unchanged - and that body is not
+    # edited. A reviewer can prove the compatibility claim by reading these
+    # three lines (docs/09-self-assembly.md, D1 and D6).
+    ca_discovery = read_ca_discovery(pki_authority)
+    if ca_discovery is not None:
+        return detect_self_assembly_state(swarm_db, pki_authority)
 
     has_join_addresses = has_non_empty_value(
         swarm_db.get("join_addresses"),
@@ -591,13 +736,60 @@ def extract_host_from_address(address: str, field_name: str) -> str:
     return stripped_address
 
 
-def normalize_join_address_for_sync_server(join_address: str) -> str:
-    host = extract_host_from_address(join_address, "swarm_db.join_addresses")
+def normalize_address_for_sync_server(address: str, field_name: str) -> str:
+    host = extract_host_from_address(address, field_name)
     try:
         ipaddress.IPv6Address(host)
         return f"[{host}]:{SYNC_CLIENT_PORT}"
     except ValueError:
         return f"{host}:{SYNC_CLIENT_PORT}"
+
+
+def normalize_join_address_for_sync_server(join_address: str) -> str:
+    return normalize_address_for_sync_server(join_address, "swarm_db.join_addresses")
+
+
+def build_discovery_sync_client_pki_authority(swarm_db: dict, pki_authority: dict) -> dict:
+    """Render the sync-client config for a self-assembling node (SUP-981).
+
+    `swarm_db.peers` is the whole deployment on the gossip port; the sync client
+    needs the same hosts on the PKI port, and it needs them as `servers`,
+    because on this path that one list is both the peers discovery asks for a
+    root and the authorities enrolment is tried against.
+
+    This node's own address is dropped when the config says what it is. Nothing
+    depends on it being dropped: a node that asks itself gets a refused
+    connection, which discovery already counts as silence. It is removed
+    because a self-entry makes every health record and every log line name an
+    address that was never going to answer.
+    """
+    peers = read_string_list(swarm_db.get("peers"), "swarm_db.peers")
+    own_address = swarm_db.get("advertise_addr")
+    own_host = None
+    if has_non_empty_value(own_address, "swarm_db.advertise_addr", str):
+        own_host = extract_host_from_address(own_address, "swarm_db.advertise_addr")
+
+    servers = []
+    seen_hosts = set()
+    for peer in peers:
+        host = extract_host_from_address(peer, "swarm_db.peers")
+        if host == own_host or host in seen_hosts:
+            continue
+        seen_hosts.add(host)
+        servers.append(normalize_address_for_sync_server(peer, "swarm_db.peers"))
+
+    rendered_pki_authority = {
+        key: value
+        for key, value in pki_authority.items()
+        # No pinned bundle on this path, by construction: detect_swarm_pki_state
+        # has already refused a config that carries both surfaces, so this only
+        # guards against rendering an empty-string caBundle the sync client
+        # would then have to interpret.
+        if key != "caBundle"
+    }
+    rendered_pki_authority["caDiscovery"] = CA_DISCOVERY_PEERS
+    rendered_pki_authority["servers"] = servers
+    return rendered_pki_authority
 
 
 def build_sync_client_pki_authority(config_data: dict) -> dict:
@@ -606,6 +798,17 @@ def build_sync_client_pki_authority(config_data: dict) -> dict:
 
     swarm_db = ensure_mapping(config_data.get("swarm_db") or {}, "swarm_db")
     pki_authority = ensure_mapping(config_data.get("pki_authority"), "pki_authority", allow_empty=False)
+
+    if read_ca_discovery(pki_authority) is not None:
+        rendered = {
+            "pki_authority": build_discovery_sync_client_pki_authority(
+                swarm_db, pki_authority
+            )
+        }
+        nvtrust = read_nvtrust(config_data)
+        if nvtrust is not None:
+            rendered["nvtrust"] = nvtrust_for_sync_client(nvtrust)
+        return rendered
 
     existing_servers = read_string_list(pki_authority.get("servers"), "pki_authority.servers")
     join_addresses = read_string_list(swarm_db.get("join_addresses"), "swarm_db.join_addresses")
@@ -690,11 +893,24 @@ def run_configure(template_path: Path, output_path: Path):
 
         swarm_config_path = Path("/sp/swarm/config.yaml")
         nvtrust = None
+        network_id = None
         if swarm_config_path.exists():
-            nvtrust = read_nvtrust(load_swarm_config(swarm_config_path))
+            swarm_config = load_swarm_config(swarm_config_path)
+            nvtrust = read_nvtrust(swarm_config)
+            pki_authority = swarm_config.get("pki_authority") or {}
+            if not isinstance(pki_authority, dict):
+                raise ValueError("Invalid config: 'pki_authority' must be a mapping")
+            network_id = read_network_id(
+                pki_authority,
+                # A self-assembly seed cannot create a usable root without it.
+                required=read_ca_discovery(pki_authority) is not None,
+            )
         log("INFO", f"NVIDIA verifier={nvtrust['verifier'] if nvtrust else 'nras'}")
+        log("INFO", f"Root networkID={network_id or '<not declared>'}")
 
-        rendered_data = patch_template(template_data, network_type, nvtrust)
+        rendered_data = patch_template(
+            template_data, network_type, nvtrust, network_id
+        )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
