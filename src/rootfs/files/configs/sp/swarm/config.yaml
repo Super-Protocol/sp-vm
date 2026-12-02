@@ -1,18 +1,27 @@
+# Every tags.* entry below is OPTIONAL. Left empty, the node runs the version
+# built into its sp-vm release and needs no credential for it; set, it names a
+# release or an image tag that the node downloads at start, which for a private
+# repository or package needs github.token. SUP-983 / docs/09-self-assembly.md.
+
 github:
-  token: ""  # GitHub personal access token (required for private repos and ghcr.io)
+  token: ""  # GitHub personal access token; only needed by the tags.* below that are set
 
 tags:
-  swarm_db: ""        # e.g. "v0.1.0" — downloads and replaces built-in binary; empty = use built-in
-  host_agent: ""      # e.g. "host-agent-v1.0.0" — required; downloads binary + service + config
-  swarm_node: ""      # e.g. "v1.2.3" — Docker image tag for ghcr.io/.../swarm-node
-  sdk: ""             # e.g. "v1.2.3" — downloads and replaces built-in SDK; empty = use built-in
+  swarm_db: ""        # e.g. "v1.1.5" — release of Super-Protocol/swarm-db; empty = built-in binary
+  host_agent: ""      # e.g. "host-agent-v1.0.0" — downloads binary + config; empty = built-in binary
+  swarm_node: ""      # image tag for ghcr.io/.../swarm-node; empty = built-in image
+  sdk: ""             # e.g. "v1.2.3" — provision-plugin-sdk release; empty = built-in SDK
   services: ""        # e.g. "develop" or "v1.2.3" — Pages path segment; downloads zips into /etc/swarm-services
-  swarm_cloud_api: "" # passed as env var to swarm-node container
-  swarm_cloud_ui: ""  # passed as env var to swarm-node container
-  auth_service: ""    # passed as env var to swarm-node container
-  pki_authority: ""   # PKI Authority container image tag; empty = use built-in default
-  gatekeeper_s3_image: ""       # passed as env var to swarm-node container
-  gatekeeper_harbor_image: ""   # passed as env var to swarm-node container
+  swarm_cloud_api: "" # image tag for ghcr.io/.../swarm-cloud-backend; empty = built-in image
+  swarm_cloud_ui: ""  # image tag for ghcr.io/.../swarm-cloud-ui; empty = built-in image
+  auth_service: ""    # image tag for ghcr.io/.../auth-service; empty = built-in image
+  pki_authority: ""   # tag of the PUBLIC ghcr.io/super-protocol/tee-pki-authority-service; empty = built-in default
+  gatekeeper_s3_image: ""       # image tag for ghcr.io/.../swarm-gatekeeper; empty = built-in image
+  gatekeeper_harbor_image: ""   # image tag for ghcr.io/.../swarm-gatekeeper; empty = built-in image
+
+# tags.services is the one entry with no built-in: the bundles come from a
+# PUBLIC GitHub Pages site, so it needs egress but never a token. A cluster
+# with it empty installs no provision plugins and provisions nothing.
 
 
 swarm_db:
@@ -27,6 +36,9 @@ swarm_db:
   # a swarm at all.
   bootstrap: true
 
+# Optional. Without them dns-manager has nothing to sync and completes anyway:
+# publish the NS + glue delegation for <global_id>.<base_domain> in your own DNS
+# instead (docs/09-self-assembly.md D5).
 powerdns_api_url: ""   # e.g. "http://ns1.example.com:8081"
 powerdns_api_key: ""   # PowerDNS API key
 base_domain: ""        # e.g. "example.com"

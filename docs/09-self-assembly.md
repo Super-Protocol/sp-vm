@@ -585,10 +585,102 @@ superseded.
    box. Document that; do not ship our OAuth client secret to customers under
    any circumstances.
 
-The customer's `swarm/config.yaml` then reduces to: `tags.*`,
+The customer's `swarm/config.yaml` then reduces to: `tags.services`,
 `pki_authority.networkID` + `caDiscovery`, `swarm_db.{node_name,peers,seed,
 bootstrap_before}`, `base_domain`, `swarm_domain`, `pki_domain`. Not one Super
-Protocol secret, and nothing the customer has to obtain from us.
+Protocol secret, and nothing the customer has to obtain from us. (`tags.*` was
+written here as if the whole block stayed required; only `tags.services` is,
+and it names a public GitHub Pages path, not a credentialled download.)
+
+### Correction, from building it (SUP-983): the inventory above is wrong twice
+
+Implementing the decision turned up two errors in the table of what is
+private. The list is **eight** artifacts, not six, and `pki-authority` is not
+one of them.
+
+**`pki-authority` is public, and the package named above does not exist.** The
+plugin pulls `ghcr.io/super-protocol/tee-pki-authority-service`
+(`swarm-cloud/services/pki-authority/helpers.py:57-58`), whose anonymous
+manifest read answers `200`. `ghcr.io/super-protocol/swarm-cloud/pki-authority`
+answers `404` — there is no such package. So nothing needs baking for the PKI
+authority; what it needed was the *built-in default version* that
+`tags.pki_authority` has always advertised and never had
+(`get_image_tag_from_env` raises when `PKI_AUTHORITY_TAG` is empty,
+`helpers.py:347-352`).
+
+**Three more private images are mandatory and were missed.** Every node runs
+every script in `/etc/swarm-service-launchers` on every boot
+(`swarm-services.sh:37-45`), and three of those scripts provision components
+whose images are in private `ghcr.io/super-protocol/swarm-cloud` packages
+(anonymous read `403` for all three):
+
+| Image | Set up by | Pull failure | Compressed amd64 |
+|---|---|---|---|
+| `swarm-cloud-backend` | `64.setup-swarm-cloud-api.sh` | fatal (`swarm-cloud-api/main.py:227-228`) | 830.2 MiB |
+| `swarm-cloud-ui` | `66.setup-swarm-cloud-ui.sh` | fatal (`swarm-cloud-ui/main.py:139-141`) | 116.1 MiB |
+| `auth-service` | `71.setup-auth-service.sh` | fatal (`auth-service/main.py:120`) | 827.8 MiB |
+
+Without them a credential-free cluster forms and then has no API, no UI and no
+login — which is not the product the one-click template sells. They are baked.
+
+**So the baked set is five images plus two binaries plus the SDK**, all of one
+swarm-cloud revision (`8de4e181`):
+
+| Artifact | Pin | Cost in the rootfs |
+|---|---|---|
+| `swarm-db` binary | release `v1.1.4` | 63.0 MiB |
+| `swarm-host-agent` + `host-agent.yaml` | release `release-pin-7bb0838c` | 8.5 MiB |
+| `provision-plugin-sdk` | release `sdk-pin-7bb0838c`, installed into the rootfs at build | 0.1 MiB |
+| `swarm-node` image | amd64 manifest digest | 830.2 MiB |
+| `swarm-cloud-backend` image | amd64 manifest digest | 830.2 MiB |
+| `auth-service` image | amd64 manifest digest | 827.8 MiB |
+| `swarm-cloud-ui` image | amd64 manifest digest | 116.1 MiB |
+| `swarm-gatekeeper` image | amd64 manifest digest | 11.5 MiB |
+
+### Baking is necessary but not sufficient
+
+Four of the plugins that consume these images call `podman pull` and treat its
+failure as fatal (`pki-authority`, `swarm-cloud-api`, `swarm-cloud-ui`,
+`auth-service`); only the two gatekeeper plugins already tolerate it
+(`swarm-gatekeeper-s3/main.py:371-372`). On a node with no credential that
+pull fails whether or not the image is already in the local store, so the
+plugin errors with the image sitting right there. The fix is one `try` per
+plugin in **swarm-cloud**, plus a services republish — it is not an sp-vm
+change, and the one-click flow does not work without it.
+
+### Three sizes worth knowing before this ships
+
+- **The rootfs grows by ~2.42 GiB** (the five archives; the layer blobs are
+  copied compressed, and the five images share only ~137 MiB of blobs). The raw
+  `.img` goes from ~4.11 GiB to ~6.5 GiB, and the published `.img.zst` grows by
+  about the same, since the added content is already compressed.
+- **Runtime storage does not change.** The initramfs reformats the state disk
+  with a fresh LUKS key on every boot (`src/initramfs/files/init.sh:245-258`),
+  so `/var/lib/containers` starts empty and these images were being pulled from
+  the registry on every boot anyway. The archives replace that download; they
+  do not add to what the store holds.
+- **Boot gains an import step** instead of a pull: `swarm-images-load.service`,
+  one bounded attempt of up to 840s, which is why it is its own unit rather
+  than more work inside `swarm-init`'s budget (SUP-375).
+
+Three of the five images are nearly identical in size and share almost no
+layers, which is a swarm-cloud build-cache artefact rather than a fact about
+the code: built so that `swarm-node`, `swarm-cloud-backend` and `auth-service`
+shared their base and dependency layers, the baked set would be roughly 1 GiB
+instead of 2.42 GiB. That is the single highest-value follow-up on this
+decision.
+
+### What a one-click cluster cannot do
+
+- **Connect to the Marketplace.** The OAuth fragment is ours and is never
+  shipped, so `auth-service` comes up with no OIDC provider and the cluster is
+  not Marketplace-connectable. This is a documented limitation of release one,
+  not a bug.
+- **Write its own DNS delegation.** The customer publishes the `NS` + glue
+  records themselves (D5).
+- **Run a version we did not build into its release**, unless the operator
+  fills in `tags.*` and `github.token` — which is exactly the old behaviour,
+  untouched.
 
 ---
 

@@ -59,6 +59,7 @@ logical_lines() {
 # must make a single bounded attempt and leave the retry to systemd.
 gate_units=(
     swarm-init.service
+    swarm-images-load.service
     pki-cert-init.service
     pki-vm-mode.service
     pki-authority-sync.service
@@ -207,7 +208,7 @@ done
 runner="$bin_dir/sp-boot-attempt.sh"
 [[ -x "$runner" ]] || fail "sp-boot-attempt.sh is missing or not executable"
 
-for unit_name in swarm-init.service pki-cert-init.service pki-vm-mode.service; do
+for unit_name in swarm-init.service swarm-images-load.service pki-cert-init.service pki-vm-mode.service; do
     path="$(unit_path "$unit_name")" || fail "$unit_name is missing"
     exec_start="$(logical_lines "$path" | sed -n 's/^ExecStart=//p' | tail -n1)"
     [[ "$exec_start" == /usr/local/bin/sp-boot-attempt.sh* ]] \

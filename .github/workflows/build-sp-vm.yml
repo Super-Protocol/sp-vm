@@ -88,17 +88,37 @@ jobs:
               --name insecure-builder \
               --buildkitd-flags '--allow-insecure-entitlement security.insecure';
 
+      # SUP-983: the private runtime artifacts baked into the image are fetched
+      # inside the build, so the token goes in as a BuildKit secret rather than
+      # a build arg: a secret mount leaves no trace in any layer, and the image
+      # a customer boots carries no credential at all. The token needs `repo`
+      # read on swarm-cloud/swarm-db (release assets) AND `read:packages` for
+      # the private ghcr packages.
+      - name: Write the build token for the baked artifacts
+        env:
+          BAKED_ARTIFACTS_TOKEN: ${{ secrets.SWARM_CLOUD_ARTIFACTS_RO || secrets.SWARM_CLOUD_SWARM_DB_REPO_RO }}
+        run: |
+          set -eu
+          test -n "$BAKED_ARTIFACTS_TOKEN"
+          install -m 600 /dev/null github_token
+          printf '%s' "$BAKED_ARTIFACTS_TOKEN" > github_token
+
       - name: Build sp-vm image
         run: |
           docker buildx build \
               -t sp-vm \
               --allow security.insecure \
               --build-context swarm_db_schema=./swarm-db-schema \
+              --secret "id=github_token,src=github_token" \
               src \
               --output type=local,dest=./out \
               --build-arg "SP_VM_IMAGE_VERSION=$SP_VM_IMAGE_VERSION" \
               --build-arg "SP_VM_BUILD_TYPE=${{ inputs.build-type }}" \
               --build-arg "S3_BUCKET=$S3_BUCKET";
+
+      - name: Drop the build token
+        if: always()
+        run: rm -f github_token
 
       - name: Publish Reference Values (CoRIM)
         uses: ./.github/actions/reference-values
