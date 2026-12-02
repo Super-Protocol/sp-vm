@@ -220,6 +220,49 @@ A single-node Swarm has no second member to enrol from, so its one VM cannot be
 rebooted without losing the Swarm. `cluster.sh` says so when it cannot promote
 the configuration.
 
+### Self-assembly: the seed rule instead of a rewritten configuration
+
+A node with `pki_authority.caDiscovery: peers` has no orchestrator to promote
+its configuration — that is the point of the mode — so it decides on **every**
+boot whether it may create a swarm. It may only when all three of these hold,
+checked in this order (`docs/09-self-assembly.md`, D3):
+
+1. `swarm_db.seed: true` in its own configuration — exactly one node of a
+   deployment sets it, so a worker can never create a swarm however the network
+   behaves, and two nodes can never both run `init`;
+2. the current time is before `swarm_db.bootstrap_before`, an RFC 3339 instant
+   the template sets to deployment time + 2 h — the only condition that can tell
+   "a cluster that never existed" from "a cluster whose nodes all happen to be
+   down right now", because that difference is not observable from the network;
+3. no address in `swarm_db.peers` has served a root on `:9443` for a continuous
+   10 minutes — this is what makes the seed's own reboot safe, and it is exactly
+   what `promote_bootstrap_config` achieves above by rewriting the configuration.
+
+Any one of them failing resolves `normal`, and the node enrols and waits for as
+long as that takes. The refusal is published to
+`/run/sp-health/pki-seed-rule.json` with its class — `seed-not-declared`,
+`bootstrap-window-closed` or `peer-serves-ca` — so a cluster that does not
+assemble says why from inside a `-release` guest.
+
+The 10-minute window does not fit in one `pki-vm-mode.service` attempt and
+nothing sleeps through it: the observed quiet accumulates in
+`/run/sp-seed-rule/quiet-since` across attempts, and while it is short the
+helper writes no mode file and exits `75`, leaving the retry to the unit's
+`Restart=on-failure`/`RestartSec=30` loop. A seed therefore takes ~11 minutes to
+create a swarm on a fresh deployment, during which its joiners retry their own
+enrolment on the same loop.
+
+That wait is reported as a wait and not as a failure: the unit passes
+`--retry-exit-code 75` to `sp-boot-attempt.sh`, so on that one code the runner
+publishes `attempting` / `retry-pending` in `pki-vm-mode.json` and prints a
+single `waiting (attempt N)` line instead of the ~25-line failure block — while
+still exiting non-zero, so the retry loop keeps firing. `:9180` rolls the node
+up as `booting` throughout, which is what it is.
+
+Like every cluster today, a self-assembled one does not survive losing all its
+nodes at once: after the creation window closes, condition 2 refuses the seed as
+well, and the cluster stays down rather than silently coming back empty.
+
 ## Bootstrap Result
 
 Bootstrap is complete when the following exist:
@@ -255,6 +298,17 @@ Each attempt publishes its verdict to `/run/sp-health/<unit>.json` — `state`
 (`attempting` / `ok` / `failed`), the attempt number, the exit code, a stable
 `reason_class`, and a pointer to that attempt's log. `/run` is tmpfs, so a
 reboot cannot leave a node looking initialised before it has initialised again.
+
+Not every non-zero exit is a failure. A unit may declare one or more codes as
+*retries* with `--retry-exit-code <n>`, for a decision that legitimately needs
+more than one attempt: the record then stays `attempting` with
+`reason_class: retry-pending`, the console gets one short `waiting (attempt N)`
+line instead of the failure block, and the exit is still non-zero so
+`Restart=on-failure` keeps firing. `pki-vm-mode.service` is the only unit that
+uses it today (`--retry-exit-code 75`, for the self-assembly seed rule's quiet
+window). Success and the unbounded-attempt verdicts — `0`, `124`, `137`, `143`
+— may never be declared, and a unit that declares nothing reports exactly as it
+did before the flag existed.
 
 A failure is also written to `/dev/console`, naming what stays down and the tail
 of the attempt's own output. On a `-release` image there is no SSH and no

@@ -141,3 +141,13 @@ reboot without creating a second one — see [Rebooting the first
 VM](02-first-vm-bootstrap.md#rebooting-the-first-vm). `swarm_db.bootstrap:
 false` makes the refusal explicit: a joining VM that loses its peers and CA
 fails loudly instead of silently bootstrapping a Swarm of its own.
+
+One opt-in field diverts the decision before any of the fields above is read:
+`pki_authority.caDiscovery: peers` selects *self-assembly*, where the VM
+discovers the root CA from a static peer list instead of being given one, and
+the mode comes from the seed rule over `swarm_db.seed`,
+`swarm_db.bootstrap_before` and what those peers are serving. The field exists
+in no configuration an orchestrator writes, so the table above is what every
+existing deployment uses. See [CA
+Discovery](03-node-join.md#ca-discovery) and [Cluster
+Self-Assembly](09-self-assembly.md).
