@@ -597,23 +597,22 @@ class ReadAttestationTest(unittest.TestCase):
         )
         self.assertNotIn("pccs.service", unit)
         self.assertIn("tdx-collateral.service", unit)
-        self.assertIn("EnvironmentFile=-/etc/swarm/pccs-qpl.env", unit)
+        self.assertIn(
+            "BindReadOnlyPaths=-/etc/swarm/pccs-qpl-bundle.pem:/etc/ssl/certs/ca-certificates.crt",
+            unit,
+        )
 
     def test_site_ca_stays_out_of_the_system_store(self):
         self.assertEqual(helper._PCCS_CA_PATH, "/etc/swarm/pccs-site-ca.pem")
         script = (SRC / "rootfs/files/configs/usr/local/bin/tdx-collateral.sh").read_text(
             encoding="utf-8"
         )
-        self.assertIn("/etc/swarm/pccs-site-ca.pem", script)
-        self.assertIn("CURL_CA_BUNDLE", script)
-        self.assertIn("SSL_CERT_FILE", script)
-        self.assertIn("/ssl/cert\\.pem$", script)
+        self.assertIn("/etc/swarm/pccs-qpl-bundle.pem", script)
         self.assertNotIn("update-ca-certificates\n", script.split("legacy_ca")[0])
         runner = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-run.sh").read_text(
             encoding="utf-8"
         )
-        self.assertIn("CURL_CA_BUNDLE", runner)
-        self.assertIn("/etc/swarm/pccs-site-ca.pem", runner)
+        self.assertIn("${bundle}:/etc/ssl/certs/ca-certificates.crt:ro", runner)
 
 
 # --- SUP-981: the self-assembly gate ----------------------------------------

@@ -1,11 +1,10 @@
 #!/bin/bash
 # Select the TDX collateral source before quote generation or verification.
-# online starts the in-guest PCCS. offline stops it and gives QPL the site
-# CA without installing that CA into the guest system trust store.
-# The QPL shipped in this image is linked against its own OpenSSL and reads
-# the CA from the cert.pem path compiled into that library. CURL_CA_BUNDLE
-# alone does not reach it. SSL_CERT_FILE covers a QPL that uses the default
-# OpenSSL lookup.
+# online starts the in-guest PCCS. offline stops it and builds a CA bundle
+# for QPL only. libcurl inside QPL reads /etc/ssl/certs/ca-certificates.crt
+# and ignores CURL_CA_BUNDLE. pki-cert-init bind-mounts the bundle over that
+# file in its own mount namespace, so the rest of the guest keeps the
+# public trust store.
 
 set -euo pipefail
 
@@ -25,31 +24,16 @@ python3 "$helper" apply-tdx-collateral \
     --ca "$ca" \
     --mode-out "$mode_file"
 
-qpl_lib="${SP_TDX_COLLATERAL_QPL:-/lib/x86_64-linux-gnu/libsgx_default_qcnl_wrapper.so.1}"
-qpl_ca_link="${SP_TDX_COLLATERAL_QPL_CA_LINK:-/etc/swarm/pccs-qpl-ca-path}"
-
-qpl_compiled_ca() {
-    [[ -r "$qpl_lib" ]] || return 0
-    strings "$qpl_lib" 2>/dev/null | grep -E '/ssl/cert\.pem$' | head -n 1 || true
-}
+qpl_bundle="${SP_TDX_COLLATERAL_QPL_BUNDLE:-/etc/swarm/pccs-qpl-bundle.pem}"
+system_bundle="${SP_TDX_COLLATERAL_SYSTEM_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 
 mode="$(tr -d '[:space:]' < "$mode_file")"
-compiled="$(qpl_compiled_ca)"
 if [[ "$mode" == "online" ]]; then
-    rm -f "$qpl_env"
-    if [[ -n "$compiled" ]]; then
-        rm -f "$compiled"
-    fi
-    rm -f "$qpl_ca_link"
+    rm -f "$qpl_env" "$qpl_bundle"
     systemctl start pccs.service
     systemctl is-active --quiet pccs.service
 else
-    printf 'CURL_CA_BUNDLE=%s\nSSL_CERT_FILE=%s\n' "$ca" "$ca" > "$qpl_env"
-    if [[ -n "$compiled" ]]; then
-        mkdir -p "$(dirname "$compiled")"
-        cp "$ca" "$compiled"
-        printf '%s\n' "$compiled" > "$qpl_ca_link"
-    fi
+    cat "$system_bundle" "$ca" > "$qpl_bundle"
     if systemctl cat pccs.service >/dev/null 2>&1; then
         systemctl disable --now pccs.service
         if systemctl is-active --quiet pccs.service; then
