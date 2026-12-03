@@ -56,10 +56,10 @@ BUILDROOT="$PWD/src/rootfs" \
 TOKEN_FILE="$token_file" \
 OUTPUT_DIR="$BAKED_CACHE/releases" \
   bash src/rootfs/files/scripts/fetch_private_releases.sh
-# One credential locally: a developer's own token does both jobs. CI splits
-# them so that reading the ghcr packages needs no issued token at all - see the
-# comment on the credentials step in .github/workflows/build-sp-vm.yml. A local
-# token still needs read:packages, which a fine-grained PAT cannot have.
+# One credential locally, two in CI - see the comment on the credentials step
+# in .github/workflows/build-sp-vm.yml for why they stay separate. Either way
+# the token needs read:packages, which only a CLASSIC PAT can carry: a
+# fine-grained PAT cannot read ghcr at all.
 BUILDROOT="$PWD/src/rootfs" \
 TOKEN_FILE="$token_file" \
 GHCR_TOKEN_FILE="$token_file" \

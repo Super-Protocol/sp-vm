@@ -102,23 +102,28 @@ jobs:
       # image a customer boots carries no credential at all. Both files are
       # written here, outside the `src` build context, and deleted below.
       #
-      # They are two credentials because they need two different things, and
-      # only one of them has to be issued by hand:
+      # They stay two separate secrets even though one token currently fills
+      # both, so that the registry half can move off a PAT later without
+      # touching the release-asset half:
       #
-      #   github_token  release assets. Needs Contents: Read on BOTH
+      #   github_token  release assets. Needs read on BOTH
       #                 Super-Protocol/swarm-db and Super-Protocol/swarm-cloud.
-      #                 A fine-grained PAT or GitHub App token is enough.
       #   ghcr_token    the five private ghcr.io/super-protocol/swarm-cloud
-      #                 packages. Defaults to this job's own GITHUB_TOKEN,
-      #                 which can pull them as soon as each package grants
-      #                 Actions access to this repository - nothing to issue,
-      #                 nothing to rotate. Set SWARM_CLOUD_GHCR_RO to a CLASSIC
-      #                 PAT with read:packages only if that is not possible; a
-      #                 fine-grained PAT cannot read ghcr at all.
+      #                 packages. Needs read:packages, which only a CLASSIC PAT
+      #                 can carry - a fine-grained PAT cannot read ghcr at all.
+      #
+      # This job's own GITHUB_TOKEN is deliberately NOT the ghcr default. The
+      # five packages were pushed by swarm-cloud's workflows, so they inherit
+      # that repository's access, and GitHub offers no per-repository grant
+      # while inheritance is on: turning it off would overwrite the access
+      # swarm-cloud's own builds and every user and team get today. So ghcr
+      # reads use the same service-account PAT, and SWARM_CLOUD_GHCR_RO stays
+      # as the seam for the day a package does grant Actions access to this
+      # repository (SUP-983, CTO 2026-12-03).
       - name: Write the build credentials for the baked artifacts
         env:
           BAKED_ARTIFACTS_TOKEN: ${{ secrets.SWARM_CLOUD_ARTIFACTS_RO || secrets.SWARM_CLOUD_SWARM_DB_REPO_RO }}
-          BAKED_GHCR_TOKEN: ${{ secrets.SWARM_CLOUD_GHCR_RO || github.token }}
+          BAKED_GHCR_TOKEN: ${{ secrets.SWARM_CLOUD_GHCR_RO || secrets.SWARM_CLOUD_ARTIFACTS_RO }}
         run: |
           set -eu
           test -n "$BAKED_ARTIFACTS_TOKEN"

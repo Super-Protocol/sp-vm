@@ -695,28 +695,35 @@ in the image, which the measurement covers. Bumping one is therefore an image
 rebuild and a re-signing, not a config edit — that is the cost of the decision,
 and it is the same cost the kernel and OVMF already carry.
 
-### What the build needs, and what nobody has to issue
+### What the build needs
 
-The node holds no credential; the build does. It turns out to need **two**, and
-only one of them is a token anyone has to create:
+The node holds no credential; the build does. It needs **one** token, passed as
+**two** BuildKit secrets so the halves can diverge later:
 
-| Credential | Reaches | Who issues it |
+| Secret | Reaches | Needs |
 |---|---|---|
-| `github_token` | the three release assets — Contents: Read on **both** `Super-Protocol/swarm-db` and `Super-Protocol/swarm-cloud` | a read-only fine-grained PAT or App token, in the `SWARM_CLOUD_ARTIFACTS_RO` repository secret |
-| `ghcr_token` | the five private `ghcr.io/super-protocol/swarm-cloud` packages | **nobody** — it is the build job's own `GITHUB_TOKEN` |
+| `github_token` | the three release assets | read on **both** `Super-Protocol/swarm-db` and `Super-Protocol/swarm-cloud` |
+| `ghcr_token` | the five private `ghcr.io/super-protocol/swarm-cloud` packages | `read:packages` |
 
-The second row is the point. A ghcr package can grant **Actions access** to a
-repository (package settings → Manage Actions access → `Super-Protocol/sp-vm`,
-role Read), after which the build's own short-lived `GITHUB_TOKEN` pulls it
-under `permissions: packages: read`. There is no PAT to mint, scope, store or
-rotate for the registry half, and nothing becomes public — the packages stay
-private and only one repository's workflows can read them.
+Both are filled from one service-account **classic** PAT in the
+`SWARM_CLOUD_ARTIFACTS_RO` repository secret. Classic, because a fine-grained
+PAT cannot read ghcr at all; a service account rather than a person, because a
+personal token is revocable out from under the build and is far wider than
+read-only.
 
-Both go in as BuildKit secrets, written outside the `src` build context, so
-neither reaches a layer or a build arg. `fetch_baked_images.sh` falls back to
-`github_token` when `ghcr_token` is absent, which is the only reason that token
-would ever need `read:packages` — and it would then have to be a **classic**
-PAT, because a fine-grained PAT cannot read ghcr at all.
+The build's own `GITHUB_TOKEN` would be cheaper for the registry half — it is
+short-lived, with nothing to mint or rotate — and that was the plan until it
+turned out not to be available. A ghcr package can grant **Actions access** to
+a repository, but only once it stops inheriting access from the repository that
+pushed it; these five were pushed by `swarm-cloud`'s workflows, so GitHub shows
+"Inherited access" and offers no per-repository grant, and turning inheritance
+off *overwrites* the access `swarm-cloud`'s own builds and every user and team
+get today. On live images that is not a trade worth making, so `ghcr_token`
+takes the PAT and `SWARM_CLOUD_GHCR_RO` remains the seam for the day a package
+does grant it (CTO, 2026-12-03).
+
+Neither secret reaches a layer or a build arg: both files are written outside
+the `src` build context and mounted with `--mount=type=secret`.
 
 A credential that is scoped per repository and per permission fails one grant
 at a time, so both fetch scripts attempt every record before giving up and name

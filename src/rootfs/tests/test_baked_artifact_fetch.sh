@@ -176,10 +176,14 @@ done
     || fail "ghcr copy failure: a partial shared layout was left behind"
 assert_in "$out" "5 baked container image(s) could not be copied" \
     "ghcr copy failure: the summary does not count every package"
-assert_in "$out" "Manage Actions access" \
-    "ghcr copy failure: the no-token route to fixing it is not mentioned"
-assert_in "$out" "CLASSIC PAT with" \
-    "ghcr copy failure: the PAT route to fixing it is not mentioned"
+assert_in "$out" "CLASSIC PAT carrying read:packages" \
+    "ghcr copy failure: the credential the fix needs is not named"
+# The failure must not send a reader at Manage Actions access: these packages
+# inherit swarm-cloud's access, so GitHub offers no per-repository grant, and
+# removing inheritance to get one overwrites what swarm-cloud's own builds and
+# every user and team have today (SUP-983, CTO 2026-12-03).
+assert_not_in "$out" "Manage Actions access" \
+    "ghcr copy failure: the message still points at a route that is not available"
 
 # --- a release asset the token cannot see is reported as a missing grant ------
 

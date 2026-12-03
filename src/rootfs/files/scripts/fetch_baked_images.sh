@@ -17,13 +17,17 @@
 # gives up: ghcr grants are per package, and learning about one missing grant
 # per build is an hour per grant.
 #
-# The registry credential is separate from the release-asset one, because the
-# cheapest way to read these packages is not a token anyone has to issue: each
-# package can grant Actions access to Super-Protocol/sp-vm, after which the
-# build's own short-lived GITHUB_TOKEN can pull them - nothing to rotate and
-# nothing to leak. GHCR_TOKEN_FILE carries that. When it is absent the
-# release-asset token is used instead, which then has to be a CLASSIC PAT with
-# read:packages, since a fine-grained PAT cannot read ghcr at all.
+# The registry credential is kept separate from the release-asset one even
+# though one token currently fills both, so the registry half can move off a
+# PAT later without touching the other. GHCR_TOKEN_FILE carries it; absent, the
+# release-asset token is used.
+#
+# Either way it has to be a CLASSIC PAT with read:packages - a fine-grained PAT
+# cannot read ghcr at all. The build's own GITHUB_TOKEN would be cheaper, but
+# it cannot work here: the five packages were pushed by swarm-cloud's workflows
+# and inherit that repository's access, and GitHub offers no per-repository
+# grant while inheritance is on - turning it off would overwrite the access
+# swarm-cloud's own builds and every user and team get today (SUP-983).
 
 set -euo pipefail
 
@@ -90,11 +94,12 @@ if [ "${#failures[@]}" -gt 0 ]; then
     echo "${#failures[@]} baked container image(s) could not be copied:" >&2
     printf '  - %s\n' "${failures[@]}" >&2
     echo >&2
-    echo "EVERY package above has to be readable. Either grant each one Actions" >&2
-    echo "access to this repository (package settings -> Manage Actions access" >&2
-    echo "-> add Super-Protocol/sp-vm with role Read), which is what lets the" >&2
-    echo "job's own GITHUB_TOKEN pull it, or supply a CLASSIC PAT with" >&2
-    echo "read:packages - a fine-grained PAT cannot read ghcr." >&2
+    echo "EVERY package above has to be readable by the registry credential." >&2
+    echo "It must be a CLASSIC PAT carrying read:packages, on an account with" >&2
+    echo "read access to Super-Protocol/swarm-cloud: a fine-grained PAT cannot" >&2
+    echo "read ghcr at all, and this job's own GITHUB_TOKEN cannot either -" >&2
+    echo "these packages inherit swarm-cloud's access, so GitHub offers no" >&2
+    echo "per-repository grant for them (SUP-983)." >&2
     exit 1
 fi
 
