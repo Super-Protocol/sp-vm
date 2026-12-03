@@ -597,6 +597,21 @@ class ReadAttestationTest(unittest.TestCase):
         )
         self.assertNotIn("pccs.service", unit)
         self.assertIn("tdx-collateral.service", unit)
+        self.assertIn("EnvironmentFile=-/etc/swarm/pccs-qpl.env", unit)
+
+    def test_site_ca_stays_out_of_the_system_store(self):
+        self.assertEqual(helper._PCCS_CA_PATH, "/etc/swarm/pccs-site-ca.pem")
+        script = (SRC / "rootfs/files/configs/usr/local/bin/tdx-collateral.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("/etc/swarm/pccs-site-ca.pem", script)
+        self.assertIn("CURL_CA_BUNDLE", script)
+        self.assertNotIn("update-ca-certificates\n", script.split("legacy_ca")[0])
+        runner = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-run.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("CURL_CA_BUNDLE", runner)
+        self.assertIn("/etc/swarm/pccs-site-ca.pem", runner)
 
 
 # --- SUP-981: the self-assembly gate ----------------------------------------

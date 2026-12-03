@@ -1469,7 +1469,7 @@ def build_sync_client_pki_authority(config_data: dict) -> dict:
 _ATTESTATION_MODES = ("online", "offline")
 _OFFLINE_CPU_TYPE = "tdx"
 _LOCAL_PCCS_URL = "https://localhost:8081/sgx/certification/v4/"
-_PCCS_CA_NAME = "pccs-site.crt"
+_PCCS_CA_PATH = "/etc/swarm/pccs-site-ca.pem"
 
 
 def read_attestation(config_data: dict) -> dict:
@@ -1881,7 +1881,7 @@ def main():
     )
     collateral_parser.add_argument(
         "--ca",
-        default=f"/usr/local/share/ca-certificates/{_PCCS_CA_NAME}",
+        default=_PCCS_CA_PATH,
         help="Site PCCS CA certificate path",
     )
     collateral_parser.add_argument(

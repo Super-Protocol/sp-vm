@@ -23,6 +23,9 @@ TimeoutStartSec=300
 Restart=on-failure
 RestartSec=60
 ExecCondition=/bin/bash -c '[[ "$(head -n1 /etc/swarm/swarm-vm-mode 2>/dev/null | tr -d "[:space:]")" == "init" ]]'
+# Present only in offline mode. QPL's libcurl then trusts the site PCCS CA
+# and nothing else; Node's own TLS store is unchanged.
+EnvironmentFile=-/etc/swarm/pccs-qpl.env
 # The `configure` step used to be an ExecStartPre, which is the one place a
 # failure leaves nothing behind on a -release guest: the unit fails before
 # ExecStart runs, so no console block and no health file. It is folded into
