@@ -1,7 +1,8 @@
 #!/bin/bash
 # Start the authority container. In offline mode the site PCCS CA is mounted
-# and given to QPL through CURL_CA_BUNDLE. It is not added to the container's
-# system trust store, and Node keeps using its own CA store.
+# for QPL only. It is not added to the container's system trust store, and
+# Node keeps using its own CA store. QPL 1.13 reads the OpenSSL default
+# cert.pem compiled into the library; later builds honor SSL_CERT_FILE.
 
 set -euo pipefail
 
@@ -31,7 +32,18 @@ args=(
 
 ca="/etc/swarm/pccs-site-ca.pem"
 if [[ -s "$ca" ]]; then
-    args+=(-v "${ca}:${ca}:ro" -e "CURL_CA_BUNDLE=${ca}")
+    args+=(
+        -v "${ca}:${ca}:ro"
+        -e "CURL_CA_BUNDLE=${ca}"
+        -e "SSL_CERT_FILE=${ca}"
+    )
+    compiled=""
+    if [[ -r /lib/x86_64-linux-gnu/libsgx_default_qcnl_wrapper.so.1 ]]; then
+        compiled="$(strings /lib/x86_64-linux-gnu/libsgx_default_qcnl_wrapper.so.1 2>/dev/null | grep -E '/ssl/cert\.pem$' | head -n 1 || true)"
+    fi
+    if [[ -n "$compiled" && -s "$compiled" ]]; then
+        args+=(-v "${compiled}:${compiled}:ro")
+    fi
 fi
 
 args+=("$PKI_CONTAINER_IMAGE")

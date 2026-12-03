@@ -606,6 +606,8 @@ class ReadAttestationTest(unittest.TestCase):
         )
         self.assertIn("/etc/swarm/pccs-site-ca.pem", script)
         self.assertIn("CURL_CA_BUNDLE", script)
+        self.assertIn("SSL_CERT_FILE", script)
+        self.assertIn("/ssl/cert\\.pem$", script)
         self.assertNotIn("update-ca-certificates\n", script.split("legacy_ca")[0])
         runner = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-run.sh").read_text(
             encoding="utf-8"
