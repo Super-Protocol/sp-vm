@@ -86,6 +86,15 @@ for arg in "$@"; do
     prev="$arg"
 done
 case "$url" in
+    *"/rate_limit")
+        # curl -sSI: headers on stdout, and no status code appended.
+        printf 'HTTP/2 200\r\nx-oauth-scopes: repo, read:packages\r\n\r\n'
+        exit 0
+        ;;
+    *"/user")
+        printf '{"login":"sp-build-bot","type":"User"}'
+        exit 0
+        ;;
     *"/repos/Super-Protocol/swarm-db/"*)
         : > "${body:-/dev/null}"
         printf '404'
@@ -266,6 +275,17 @@ assert_in "$out" "provision_plugin_sdk" \
 # three are reported, and the count is exact.
 assert_in "$out" "3 baked release asset(s) could not be fetched" \
     "release failures: the summary does not count exactly the failures"
+
+# A 404 on an internal repository has two causes with one status - no repo
+# scope, or an account that is not an org member - so the report has to name
+# the account and the scopes, or the reader cannot tell which. Learning that
+# by elimination costs one build per guess.
+assert_in "$out" "Both are INTERNAL repositories" \
+    "release 404: the two causes of a 404 on an internal repo are not explained"
+assert_in "$out" "authenticates as: sp-build-bot" \
+    "release 404: the account behind the token is not named"
+assert_in "$out" "carries scopes: repo, read:packages" \
+    "release 404: the token's scopes are not reported"
 
 # An asset that downloads but does not match its pin must fail, and must not be
 # left in the output directory - which is a persistent cache for a local build.

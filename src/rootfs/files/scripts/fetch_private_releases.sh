@@ -43,6 +43,27 @@ api_get() {
         "$url"
 }
 
+# Who the token is and what it may do. Both are answers GitHub gives for the
+# token itself and neither is secret material - but without them a 404 cannot
+# be localised, because "no repo scope" and "the account is not an org member"
+# produce the identical status on an internal repository. One round trip here
+# saves a build per guess.
+describe_token_identity() {
+    local file="$1" what="$2" token scopes login
+    token="$(tr -d '[:space:]' < "$file")"
+    scopes="$(curl -sSI -m 20 -H "Authorization: token ${token}" \
+        https://api.github.com/rate_limit 2>/dev/null \
+        | tr -d '\r' | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes:[[:space:]]*//p')"
+    login="$(curl -sS -m 20 -H "Authorization: token ${token}" \
+        https://api.github.com/user 2>/dev/null | jq -r '.login // empty')"
+    echo "  ${what} authenticates as: ${login:-<unknown>}" >&2
+    if [ -n "$scopes" ]; then
+        echo "  ${what} carries scopes: ${scopes}" >&2
+    else
+        echo "  ${what} reports no scopes (a fine-grained PAT or App token reports none here; a classic PAT always lists them)" >&2
+    fi
+}
+
 # A 401 is the token string itself, not a grant, so the only useful thing to
 # say about it is its shape - and that cannot be the value. A GitHub token has
 # no whitespace in it, so surrounding whitespace is stripped above rather than
@@ -135,6 +156,10 @@ if [ "${#failures[@]}" -gt 0 ]; then
     echo >&2
     if printf '%s\n' "${failures[@]}" | grep -q 'HTTP 40[34]'; then
         echo "The build token needs read access to EVERY repository above." >&2
+        echo "Both are INTERNAL repositories, so a token reaches them only when its" >&2
+        echo "account is a member of the Super-Protocol organisation AND the token" >&2
+        echo "carries the repo scope. Either one missing reads as 404." >&2
+        describe_token_identity "$TOKEN_FILE" "release-asset token"
     fi
     if printf '%s\n' "${failures[@]}" | grep -q 'HTTP 401'; then
         echo "A 401 is the token itself, not a grant - check it was stored whole:" >&2
