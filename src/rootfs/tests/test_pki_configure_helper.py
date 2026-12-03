@@ -1412,6 +1412,184 @@ class LegacySyncClientConfigIsByteIdentical(unittest.TestCase):
         )
 
 
+# --- SUP-988: the gossip bootstrap list --------------------------------------
+#
+# `memberlist.join_addresses` in /etc/swarm-db/config.yaml decides which nodes a
+# node's SwarmDB gossips with. A self-assembly config carries no
+# `swarm_db.join_addresses` at all, so reading only that field gave every node
+# of such a deployment an empty list - each one a swarm of one, with no quorum
+# layer to notice and no partition to heal. The renderer
+# (generate-swarm-db-config.sh) asks for the list here instead of deciding for
+# itself; its own end is test_generate_swarm_db_config.sh.
+
+GENERATOR = SRC / "rootfs/files/configs/usr/local/bin/generate-swarm-db-config.sh"
+
+
+class SwarmDbJoinAddresses(unittest.TestCase):
+    def joined(self, **kwargs) -> list:
+        return helper.build_swarm_db_join_addresses(self_assembly_config(**kwargs))
+
+    def test_peers_become_join_addresses_on_the_gossip_port(self):
+        self.assertEqual(
+            self.joined(),
+            ["10.0.0.4:7946", "10.0.0.5:7946", "10.0.0.6:7946"],
+        )
+
+    def test_this_node_is_dropped_from_its_own_peer_list(self):
+        self.assertEqual(
+            self.joined(advertise="10.0.0.5:7946"),
+            ["10.0.0.4:7946", "10.0.0.6:7946"],
+        )
+
+    def test_the_gossip_port_is_rendered_whatever_port_the_config_names(self):
+        # `peers` is one deployment-wide list, and the template that writes it
+        # has no reason to prefer either port.
+        self.assertEqual(
+            self.joined(peers=["10.0.0.4:9443", "10.0.0.5"], advertise="10.0.0.6"),
+            ["10.0.0.4:7946", "10.0.0.5:7946"],
+        )
+
+    def test_duplicate_peers_are_rendered_once(self):
+        self.assertEqual(
+            self.joined(peers=["10.0.0.4:7946", "10.0.0.4:9443", "10.0.0.5:7946"]),
+            ["10.0.0.4:7946", "10.0.0.5:7946"],
+        )
+
+    def test_ipv6_peers_are_bracketed(self):
+        self.assertEqual(
+            self.joined(
+                peers=["[2001:db8::4]:7946", "2001:db8::5"],
+                advertise="[2001:db8::5]:9443",
+            ),
+            ["[2001:db8::4]:7946"],
+        )
+
+    def test_a_deployment_of_one_bootstraps_against_nobody(self):
+        # The empty list is correct here and only here: the only peer is this
+        # node. It is the same empty list a bootstrap node has always rendered.
+        self.assertEqual(self.joined(peers=["10.0.0.4:7946"], advertise="10.0.0.4"), [])
+
+    def test_peers_are_required(self):
+        # Not "no peers, so no bootstrap list": that is the silent swarm-of-one
+        # this issue is about. Same refusal as the mode decision.
+        for peers in (None, []):
+            with self.subTest(peers=peers):
+                with self.assertRaises(ValueError) as caught:
+                    self.joined(peers=peers)
+                self.assertIn("swarm_db.peers", str(caught.exception))
+
+    def test_a_malformed_gate_is_an_error_not_a_legacy_config(self):
+        with self.assertRaises(ValueError) as caught:
+            self.joined(discovery="peerz")
+        self.assertIn("pki_authority.caDiscovery", str(caught.exception))
+
+    def test_the_gossip_and_pki_lists_name_the_same_nodes(self):
+        # The point of deriving both from self_assembly_peer_addresses: a node
+        # that gossips with a different set than it enrols against would hold
+        # the swarm's PKI and none of its data, or the reverse.
+        def hosts(addresses):
+            return [helper.extract_host_from_address(a, "x") for a in addresses]
+
+        for kwargs in (
+            {},
+            {"advertise": "10.0.0.5"},
+            {"advertise": "10.0.0.5:7946"},
+            {"peers": ["10.0.0.4:9443", "10.0.0.4:7946", "10.0.0.5"]},
+            {"peers": ["[2001:db8::4]:7946", "2001:db8::5"], "advertise": "2001:db8::5"},
+        ):
+            with self.subTest(**kwargs):
+                data = self_assembly_config(**kwargs)
+                self.assertEqual(
+                    hosts(helper.build_swarm_db_join_addresses(data)),
+                    hosts(helper.self_assembly_peer_servers(data["swarm_db"])),
+                )
+
+    def test_the_renderer_binds_the_port_this_module_maps_peers_to(self):
+        # A tripwire across the two files: the gossip port is declared here and
+        # hard-coded in the generator's memberlist block. If one moves without
+        # the other, every self-assembly node bootstraps against a closed port.
+        script = GENERATOR.read_text(encoding="utf-8")
+        for key in ("bind_port", "advertise_port"):
+            with self.subTest(key=key):
+                self.assertIn(f"'{key}': {helper.MEMBERLIST_PORT},", script)
+
+
+class LegacySwarmDbJoinAddressesAreUntouched(unittest.TestCase):
+    """The orchestrator path's bootstrap list, as the config carries it.
+
+    Every swarm in use boots from this field, written by cluster.sh,
+    spvm_cloud.py or an operator. Nothing here validates, normalises or reorders
+    it: whatever those three wrote is what SwarmDB has always gossiped against.
+    """
+
+    def test_a_join_config_renders_its_own_addresses_verbatim(self):
+        data = config(join=["10.0.0.10:7946", "10.0.0.12:9999", " 10.0.0.13 "], ca=CA)
+        data["pki_authority"]["servers"] = ["10.0.0.10:9443"]
+        self.assertEqual(
+            helper.build_swarm_db_join_addresses(data),
+            ["10.0.0.10:7946", "10.0.0.12:9999", " 10.0.0.13 "],
+        )
+
+    def test_a_bootstrap_config_renders_an_empty_list(self):
+        for data in (config(), {"swarm_db": {"node_name": "node-1"}}, {}):
+            with self.subTest(data=data):
+                self.assertEqual(helper.build_swarm_db_join_addresses(data), [])
+
+    def test_a_stray_peers_list_is_not_read_without_the_gate(self):
+        # Same property as GateAbsenceTable, for the renderer: the new field is
+        # unreachable while `caDiscovery` is absent, so a copied Azure config or
+        # a half-finished edit cannot redirect a legacy node's gossip.
+        data = with_self_assembly_fields(config(join=["10.0.0.10:7946"], ca=CA))
+        data["pki_authority"]["servers"] = ["10.0.0.10:9443"]
+        self.assertEqual(
+            helper.build_swarm_db_join_addresses(data), ["10.0.0.10:7946"]
+        )
+
+
+class SwarmDbJoinAddressesCommand(unittest.TestCase):
+    """The subcommand generate-swarm-db-config.sh actually calls."""
+
+    def run_command(self, body: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.yaml"
+            config_path.write_text(body, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, str(HELPER), "swarm-db-join-addresses",
+                 "--config", str(config_path)],
+                capture_output=True, text=True,
+            )
+
+    def test_the_list_is_json_on_stdout_and_nothing_else(self):
+        result = self.run_command(
+            yaml.dump(self_assembly_config(advertise="10.0.0.5"))
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout), ["10.0.0.4:7946", "10.0.0.6:7946"]
+        )
+        self.assertEqual(result.stdout.count("\n"), 1)
+
+    def test_a_rejected_config_exits_non_zero_with_an_empty_stdout(self):
+        # The caller splices stdout into the config it renders, under `set -e`.
+        # A non-zero exit keeps swarm-db from starting; printing a fallback here
+        # would start it isolated instead.
+        result = self.run_command(
+            yaml.dump(self_assembly_config(peers=None))
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("swarm_db.peers", result.stderr)
+
+    def test_a_missing_config_is_an_error(self):
+        result = subprocess.run(
+            [sys.executable, str(HELPER), "swarm-db-join-addresses",
+             "--config", "/nonexistent/config.yaml"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+
+
 class RootNetworkIdRendering(unittest.TestCase):
     """The seed's own root must carry the networkID its joiners look for.
 

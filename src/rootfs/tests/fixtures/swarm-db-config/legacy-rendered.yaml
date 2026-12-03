@@ -1,0 +1,30 @@
+jq:
+  enabled: true
+  host: 0.0.0.0
+  port: 8080
+memberlist:
+  advertise_addr: 10.0.0.11
+  advertise_port: 7946
+  bind_addr: 0.0.0.0
+  bind_port: 7946
+  encryption:
+    mode: static
+    static_value: 7f3a9c1d4b2e8a6f5c0d9e8b7a6f5e4d3c2b1a0998877665544332211aabbccd
+  gossip_interval: 200ms
+  join_addresses:
+  - 10.0.0.10:7946
+  - 10.0.0.12:7946
+  probe_interval: 1s
+  probe_timeout: 500ms
+  suspicion_max_time_multiplier: 6
+node:
+  data_dir: __DATA_DIR__
+  host: 0.0.0.0
+  name: swarm-node-2
+  port: 8001
+  schema_file: /etc/swarm-db/schema.yaml
+sql:
+  enabled: true
+  host: 0.0.0.0
+  port: 3306
+  system_database: swarmdb

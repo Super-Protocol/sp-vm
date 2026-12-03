@@ -178,6 +178,18 @@ Rules inside the new branch:
 `caDiscovery` key and `servers` derived from `swarm_db.peers` minus this node's
 own address, with `caBundle` omitted.
 
+`generate-swarm-db-config.sh` needs the same list for
+`memberlist.join_addresses`, and asks the helper
+(`swarm-db-join-addresses`) rather than reading the config itself, so the gate
+is still read in exactly one place. On this path there is no
+`swarm_db.join_addresses` to render from — no orchestrator writes one — so the
+gossip bootstrap list is `swarm_db.peers` minus this node on the memberlist
+port: the same derivation as the PKI servers (`self_assembly_peer_addresses`),
+a different port. Rendering only the legacy field gave every node of a
+deployment an empty bootstrap list, so each one formed a single-node swarm while
+its PKI chain assembled normally (SUP-988) — the shape §"Why a fork is
+unrecoverable here" says nothing heals.
+
 ### Why this shape
 
 - **The gate is one key, and it is the only thing that can divert the

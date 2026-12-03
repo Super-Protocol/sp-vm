@@ -1,0 +1,16 @@
+# A self-assembly node (docs/09-self-assembly.md): the gate is set,
+# `swarm_db.join_addresses` does not exist, and `swarm_db.peers` lists the whole
+# deployment INCLUDING this node. Peers are listed on the gossip port, the way
+# the Azure template writes them.
+swarm_db:
+  node_name: swarm-node-2
+  advertise_addr: 10.0.0.11
+  peers:
+    - "10.0.0.10:7946"
+    - "10.0.0.11:7946"
+    - "10.0.0.12:7946"
+  seed: false
+  bootstrap_before: "2026-12-02T16:35:00Z"
+pki_authority:
+  networkID: swarm-9f1c0c5e
+  caDiscovery: peers

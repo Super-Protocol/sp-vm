@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import ipaddress
+import json
 import os
 import secrets
 import statistics
@@ -21,6 +22,15 @@ SWARM_NETWORK_TYPE_FILE = "/etc/swarm/swarm-network-type"
 SWARM_MAA_ENDPOINT_FILE = "/etc/swarm/swarm-maa-endpoint"
 SERVICE_NAME = "pki-configure-helper"
 SYNC_CLIENT_PORT = 9443
+
+# The gossip port every node of a swarm listens on. Hard-coded in the swarm-db
+# config generate-swarm-db-config.sh renders (memberlist.bind_port /
+# advertise_port), and the port `swarm_db.peers` is written with. It lives here
+# because the same list of peers is rendered for two ports now, and a node that
+# bootstraps gossip against the PKI port joins nothing. The orchestrator side
+# keeps its own copy (`scripts/azure/cluster_config.py` GOSSIP_PORT): it runs on
+# an operator's machine, not in a guest, and cannot import this module.
+MEMBERLIST_PORT = 7946
 
 MAA_CONNECT_TIMEOUT_SECONDS = 2
 MAA_TOTAL_TIMEOUT_SECONDS = 3
@@ -1005,13 +1015,7 @@ def detect_self_assembly_state(
     inputs, injected so the whole D3 failure-mode table is reachable from a
     unit test.
     """
-    peers = read_string_list(swarm_db.get("peers"), "swarm_db.peers")
-    if not peers:
-        raise ValueError(
-            "Invalid config: 'pki_authority.caDiscovery' is set, so "
-            "'swarm_db.peers' must list every node of this deployment, "
-            "including this one"
-        )
+    peers = read_self_assembly_peers(swarm_db)
 
     # Required here and nowhere else: with no pinned bundle, the networkID
     # extension in the discovered root is all that ties that root to this
@@ -1263,13 +1267,18 @@ def extract_host_from_address(address: str, field_name: str) -> str:
     return stripped_address
 
 
-def normalize_address_for_sync_server(address: str, field_name: str) -> str:
-    host = extract_host_from_address(address, field_name)
+def format_host_port(host: str, port: int) -> str:
+    """`host:port`, bracketing a bare IPv6 host so the result re-parses."""
     try:
         ipaddress.IPv6Address(host)
-        return f"[{host}]:{SYNC_CLIENT_PORT}"
+        return f"[{host}]:{port}"
     except ValueError:
-        return f"{host}:{SYNC_CLIENT_PORT}"
+        return f"{host}:{port}"
+
+
+def normalize_address_for_sync_server(address: str, field_name: str) -> str:
+    host = extract_host_from_address(address, field_name)
+    return format_host_port(host, SYNC_CLIENT_PORT)
 
 
 def normalize_join_address_for_sync_server(join_address: str) -> str:
@@ -1304,28 +1313,102 @@ def build_discovery_sync_client_pki_authority(swarm_db: dict, pki_authority: dic
     return rendered_pki_authority
 
 
-def self_assembly_peer_servers(swarm_db: dict) -> list[str]:
-    """`swarm_db.peers` as PKI authority addresses, with this node dropped.
+def read_self_assembly_peers(swarm_db: dict) -> list[str]:
+    """`swarm_db.peers`, which a self-assembly config must carry.
 
-    One derivation for the two things that need it: the servers the sync client
-    discovers a root from and enrols against (SUP-981), and the addresses the
-    seed rule probes for quiet (SUP-982). The two must not be able to drift.
+    Non-empty is part of reading the field, not a check one caller happens to
+    make: on this path `peers` IS the deployment, and the cost of treating a
+    missing list as "no peers" is a node that quietly becomes a swarm of one -
+    in the PKI chain (SUP-981), in the seed rule (SUP-982) and in the gossip
+    bootstrap list (SUP-988) alike.
     """
     peers = read_string_list(swarm_db.get("peers"), "swarm_db.peers")
+    if not peers:
+        raise ValueError(
+            "Invalid config: 'pki_authority.caDiscovery' is set, so "
+            "'swarm_db.peers' must list every node of this deployment, "
+            "including this one"
+        )
+    return peers
+
+
+def self_assembly_peer_addresses(swarm_db: dict, port: int) -> list[str]:
+    """`swarm_db.peers` on `port`, deduplicated by host, with this node dropped.
+
+    ONE derivation of "the rest of my deployment" for every consumer of it. The
+    list is written once by the template and read for three different ports'
+    worth of purposes, so the self-exclusion and the deduplication live here and
+    the callers only choose a port. A caller that re-derived either would be a
+    node that probes, enrols or gossips against a different set than the other
+    two - and on this path the set IS the swarm.
+    """
+    peers = read_self_assembly_peers(swarm_db)
     own_address = swarm_db.get("advertise_addr")
     own_host = None
     if has_non_empty_value(own_address, "swarm_db.advertise_addr", str):
         own_host = extract_host_from_address(own_address, "swarm_db.advertise_addr")
 
-    servers = []
+    addresses = []
     seen_hosts = set()
     for peer in peers:
         host = extract_host_from_address(peer, "swarm_db.peers")
         if host == own_host or host in seen_hosts:
             continue
         seen_hosts.add(host)
-        servers.append(normalize_address_for_sync_server(peer, "swarm_db.peers"))
-    return servers
+        addresses.append(format_host_port(host, port))
+    return addresses
+
+
+def self_assembly_peer_servers(swarm_db: dict) -> list[str]:
+    """`swarm_db.peers` as PKI authority addresses, with this node dropped.
+
+    The servers the sync client discovers a root from and enrols against
+    (SUP-981), and the addresses the seed rule probes for quiet (SUP-982).
+    """
+    return self_assembly_peer_addresses(swarm_db, SYNC_CLIENT_PORT)
+
+
+def self_assembly_memberlist_join_addresses(swarm_db: dict) -> list[str]:
+    """`swarm_db.peers` as gossip bootstrap addresses, with this node dropped.
+
+    SUP-988: a self-assembly config leaves `swarm_db.join_addresses` empty - the
+    orchestrator that would have written it does not exist on this path - so
+    without this the SwarmDB of every node in the deployment came up with an
+    empty `memberlist.join_addresses` and gossiped with nobody. The PKI chain
+    assembled and the store did not.
+    """
+    return self_assembly_peer_addresses(swarm_db, MEMBERLIST_PORT)
+
+
+def build_swarm_db_join_addresses(config_data: dict):
+    """The `memberlist.join_addresses` this node's swarm-db config must carry.
+
+    Which of the two peer surfaces answers that question is decided HERE, by the
+    same `read_ca_discovery` gate that decides the vm-mode, and not a second
+    time by the renderer: generate-swarm-db-config.sh asks this and splices in
+    the answer.
+
+    Deliberately unannotated: the legacy branch hands back whatever the config
+    holds, which is a string list in every config in use and is not inspected
+    here either way.
+    """
+    if not isinstance(config_data, dict):
+        raise ValueError("Invalid config: root must be a mapping")
+
+    swarm_db = ensure_mapping(config_data.get("swarm_db") or {}, "swarm_db")
+    pki_authority = ensure_mapping(
+        config_data.get("pki_authority") or {}, "pki_authority"
+    )
+
+    if read_ca_discovery(pki_authority) is not None:
+        return self_assembly_memberlist_join_addresses(swarm_db)
+
+    # The legacy surface, returned exactly as the config carries it - not
+    # validated, not normalised, not even type-checked. Every swarm in use is on
+    # this path and the orchestrator that wrote the field also wrote the port;
+    # anything done to the value here would be a change to what cluster.sh,
+    # OpenStack and bare-metal nodes have gossiped against all along.
+    return swarm_db.get("join_addresses") or []
 
 
 def build_sync_client_pki_authority(config_data: dict) -> dict:
@@ -1518,6 +1601,27 @@ def run_configure_sync_client(config_path: Path, output_path: Path) -> int:
         return 1
 
 
+def run_swarm_db_join_addresses(config_path: Path) -> int:
+    """Print the memberlist bootstrap list as a JSON array on stdout.
+
+    stdout rather than an `--output` file, unlike every other subcommand here:
+    the one caller is generate-swarm-db-config.sh, which needs the value in a
+    shell variable to splice into the config it renders. log() writes to stderr,
+    so stdout carries the JSON and nothing else.
+    """
+    if not config_path.exists():
+        log("ERROR", f"Config file does not exist: {config_path}")
+        return 1
+
+    try:
+        config_data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        join_addresses = build_swarm_db_join_addresses(config_data)
+        print(json.dumps(join_addresses))
+        return 0
+    except Exception as error:
+        log("ERROR", f"Failed to render swarm-db join addresses: {error}")
+        return 1
+
 
 def generate_swarm_key(swarm_key_path: Path = Path(SWARM_KEY_FILE)) -> None:
     """Generate a 32-byte swarm key once and reuse it on subsequent runs."""
@@ -1581,6 +1685,16 @@ def main():
         help="Path to rendered sync-client config",
     )
 
+    swarm_db_join_addresses_parser = subparsers.add_parser(
+        "swarm-db-join-addresses",
+        help="Print this node's memberlist join addresses as JSON on stdout",
+    )
+    swarm_db_join_addresses_parser.add_argument(
+        "--config",
+        default="/sp/swarm/config.yaml",
+        help="Path to swarm config (default: /sp/swarm/config.yaml)",
+    )
+
     get_vm_mode_parser = subparsers.add_parser(
         "get-vm-mode",
         help="Detect vm-mode (init/normal) from /sp/swarm/config.yaml and save to file",
@@ -1606,6 +1720,9 @@ def main():
 
     if args.command == "configure-sync-client":
         return run_configure_sync_client(Path(args.config), Path(args.output))
+
+    if args.command == "swarm-db-join-addresses":
+        return run_swarm_db_join_addresses(Path(args.config))
 
     if args.command == "get-vm-mode":
         return run_get_vm_mode(Path(args.config), Path(args.output))
