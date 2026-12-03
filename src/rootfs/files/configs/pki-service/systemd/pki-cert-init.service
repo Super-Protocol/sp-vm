@@ -1,8 +1,8 @@
 [Unit]
 Description=PKI certificate initialization service
-After=sp-nvidia-gpu-ready.service pccs.service pki-vm-mode.service
+After=sp-nvidia-gpu-ready.service tdx-collateral.service pki-vm-mode.service
 Wants=pki-vm-mode.service
-Requires=sp-nvidia-gpu-ready.service pccs.service pki-vm-mode.service
+Requires=sp-nvidia-gpu-ready.service tdx-collateral.service pki-vm-mode.service
 # SUP-375: retry forever, but never faster than RestartSec.
 StartLimitIntervalSec=0
 
@@ -23,6 +23,10 @@ TimeoutStartSec=300
 Restart=on-failure
 RestartSec=60
 ExecCondition=/bin/bash -c '[[ "$(head -n1 /etc/swarm/swarm-vm-mode 2>/dev/null | tr -d "[:space:]")" == "init" ]]'
+# Offline only. QPL's libcurl reads this path and does not honor
+# CURL_CA_BUNDLE. The bind is private to this service, so the guest system
+# trust store is unchanged and Node keeps its own CA store.
+BindReadOnlyPaths=-/etc/swarm/pccs-qpl-bundle.pem:/etc/ssl/certs/ca-certificates.crt
 # The `configure` step used to be an ExecStartPre, which is the one place a
 # failure leaves nothing behind on a -release guest: the unit fails before
 # ExecStart runs, so no console block and no health file. It is folded into

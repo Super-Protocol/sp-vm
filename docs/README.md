@@ -35,6 +35,8 @@ of untrusted networks is outside the scope of this documentation.
 8. [Azure confidential VM attestation](08-azure-attestation.md)
 9. [Cluster self-assembly](09-self-assembly.md) — design record for
    proposed behaviour; not implemented, and deliberately outside the PDF
+10. [Site PCCS for offline TDX](10-offline-pccs.md) — runbook for the
+    Intel 1.27 REQ package; outside the PDF
 
 PDF generation instructions and host dependencies are documented in
 [Building the PDF Documentation](PDF-BUILD.md).
