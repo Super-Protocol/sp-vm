@@ -1,0 +1,17 @@
+# A node joining an orchestrator-built swarm: `swarm_db.join_addresses` is
+# written by cluster.sh / spvm_cloud.py and there is no `caDiscovery` key. This
+# is the shape every swarm in use today boots with.
+swarm_db:
+  node_name: swarm-node-2
+  advertise_addr: 10.0.0.11
+  join_addresses:
+    - "10.0.0.10:7946"
+    - "10.0.0.12:7946"
+pki_authority:
+  networkID: swarm
+  caBundle: |
+    -----BEGIN CERTIFICATE-----
+    MIIB
+    -----END CERTIFICATE-----
+  servers:
+    - "10.0.0.10:9443"

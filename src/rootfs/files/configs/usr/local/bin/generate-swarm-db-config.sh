@@ -1,13 +1,35 @@
 #!/bin/bash
 set -euo pipefail
 
-CONFIG="/sp/swarm/config.yaml"
-SWARM_KEY_FILE="/etc/swarm/swarm.key"
+# Renders /etc/swarm-db/config.yaml from /sp/swarm/config.yaml at every
+# swarm-db.service start (ExecStartPre).
+#
+# SUP-988: memberlist.join_addresses is NOT read off the config directly any
+# more. A self-assembly deployment (pki_authority.caDiscovery: peers) has no
+# orchestrator to write swarm_db.join_addresses and lists its whole deployment
+# in swarm_db.peers instead (docs/09-self-assembly.md), so a node rendering
+# join_addresses from the legacy field alone came up with an empty gossip
+# bootstrap list and formed a one-node cluster - the PKI chain assembled, the
+# store did not. Which of the two surfaces answers is decided once, by the same
+# caDiscovery gate that decides the vm-mode:
+#
+#   pki_configure_helper.py swarm-db-join-addresses
+#
+# The paths below are overridable so the suite in src/rootfs/tests can run this
+# script against a throwaway root; nothing in the image sets them.
+
+CONFIG="${SP_SWARM_DB_SWARM_CONFIG:-/sp/swarm/config.yaml}"
+SWARM_KEY_FILE="${SP_SWARM_DB_SWARM_KEY_FILE:-/etc/swarm/swarm.key}"
+OUTPUT="${SP_SWARM_DB_OUTPUT:-/etc/swarm-db/config.yaml}"
+DATA_DIR="${SP_SWARM_DB_DATA_DIR:-/var/lib/swarm-db}"
+SCHEMA_FILE="${SP_SWARM_DB_SCHEMA_FILE:-/etc/swarm-db/schema.yaml}"
+HELPER="${SP_SWARM_DB_HELPER:-/usr/local/bin/pki-authority/pki_configure_helper.py}"
+PYTHON_BIN="${SP_SWARM_DB_PYTHON:-python3}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [generate-swarm-db-config] $*"; }
 
 cfg() {
-    python3 -c "
+    "$PYTHON_BIN" -c "
 import yaml
 c = yaml.safe_load(open('$CONFIG')) or {}
 v = c
@@ -36,7 +58,7 @@ fi
 if [ -z "$ADVERTISE_ADDR" ]; then
     log "auto-detecting external IP..."
     ADVERTISE_ADDR=$(curl -sf --max-time 5 https://myip.wtf/json \
-        | python3 -c "import sys,json; print(json.load(sys.stdin).get('YourFuckingIPAddress',''))" 2>/dev/null || true)
+        | "$PYTHON_BIN" -c "import sys,json; print(json.load(sys.stdin).get('YourFuckingIPAddress',''))" 2>/dev/null || true)
     [ -z "$ADVERTISE_ADDR" ] && \
         ADVERTISE_ADDR=$(curl -sf --max-time 5 https://api.ipify.org 2>/dev/null || true)
     if [ -z "$ADVERTISE_ADDR" ]; then
@@ -46,25 +68,30 @@ if [ -z "$ADVERTISE_ADDR" ]; then
     log "detected advertise_addr: $ADVERTISE_ADDR"
 fi
 
-log "generating /etc/swarm-db/config.yaml (node=$NODE_NAME, advertise=$ADVERTISE_ADDR)..."
-mkdir -p /etc/swarm-db /var/lib/swarm-db
+# A failure here is deliberately fatal: a config the gate cannot read would
+# otherwise start swarm-db with an empty bootstrap list, which is how a node
+# silently becomes its own cluster.
+JOIN_ADDRESSES=$("$PYTHON_BIN" "$HELPER" swarm-db-join-addresses --config "$CONFIG")
+log "gossip bootstrap peers: $JOIN_ADDRESSES"
+
+log "generating $OUTPUT (node=$NODE_NAME, advertise=$ADVERTISE_ADDR)..."
+mkdir -p "$(dirname "$OUTPUT")" "$DATA_DIR"
 
 NODE_NAME_VAL="$NODE_NAME" ADVERTISE_ADDR_VAL="$ADVERTISE_ADDR" SWARM_KEY_VAL="$SWARM_KEY" \
-python3 - << 'PYEOF'
-import yaml, os
+JOIN_ADDRESSES_VAL="$JOIN_ADDRESSES" OUTPUT_VAL="$OUTPUT" DATA_DIR_VAL="$DATA_DIR" \
+SCHEMA_FILE_VAL="$SCHEMA_FILE" \
+"$PYTHON_BIN" - << 'PYEOF'
+import json, yaml, os
 
-with open('/sp/swarm/config.yaml') as f:
-    swarm_cfg = yaml.safe_load(f) or {}
-
-join_addresses = (swarm_cfg.get('swarm_db') or {}).get('join_addresses') or []
+join_addresses = json.loads(os.environ['JOIN_ADDRESSES_VAL'])
 
 config = {
     'node': {
         'name': os.environ['NODE_NAME_VAL'],
         'host': '0.0.0.0',
         'port': 8001,
-        'data_dir': '/var/lib/swarm-db',
-        'schema_file': '/etc/swarm-db/schema.yaml',
+        'data_dir': os.environ['DATA_DIR_VAL'],
+        'schema_file': os.environ['SCHEMA_FILE_VAL'],
     },
     'memberlist': {
         'bind_addr': '0.0.0.0',
@@ -97,7 +124,7 @@ if swarm_key:
         'static_value': swarm_key,
     }
 
-with open('/etc/swarm-db/config.yaml', 'w') as f:
+with open(os.environ['OUTPUT_VAL'], 'w') as f:
     yaml.dump(config, f, default_flow_style=False)
 PYEOF
 
