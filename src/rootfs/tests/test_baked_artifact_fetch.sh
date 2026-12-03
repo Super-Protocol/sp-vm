@@ -185,6 +185,59 @@ assert_in "$out" "CLASSIC PAT carrying read:packages" \
 assert_not_in "$out" "Manage Actions access" \
     "ghcr copy failure: the message still points at a route that is not available"
 
+# --- a rejected token is told apart from a missing grant ----------------------
+
+# The build hit HTTP 401 on all three assets with a freshly created PAT, which
+# is "Bad credentials" - the token string, not its scopes. A secret stored with
+# a stray space reads exactly like a revoked one unless the space is ruled out,
+# so surrounding whitespace is stripped and the shape is reported.
+case_dir="$test_root/releases-401"
+mkdir -p "$case_dir/bin" "$case_dir/out"
+mkdir -p "$case_dir/bin"
+cat > "$case_dir/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+body=""
+prev=""
+for arg in "$@"; do
+    [ "$prev" = "-o" ] && body="$arg"
+    # The token must reach curl with no whitespace around it.
+    case "$arg" in
+        "Authorization: token "*) printf '%s' "${arg#Authorization: token }" > "$TOKEN_SEEN_FILE" ;;
+    esac
+    prev="$arg"
+done
+: > "${body:-/dev/null}"
+printf '401'
+STUB
+chmod 0755 "$case_dir/bin/curl"
+printf '  ghp_%s 
+' "$(printf 'a%.0s' {1..36})" > "$case_dir/pat"
+out="$(env \
+    PATH="$case_dir/bin:$PATH" \
+    TOKEN_SEEN_FILE="$case_dir/token-seen" \
+    BUILDROOT="$repository_root/src/rootfs" \
+    TOKEN_FILE="$case_dir/pat" \
+    OUTPUT_DIR="$case_dir/out" \
+    bash "$scripts_dir/fetch_private_releases.sh" 2>&1)"
+
+seen="$(cat "$case_dir/token-seen" 2>/dev/null || true)"
+[[ "$seen" == "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]] \
+    || fail "token whitespace: curl was handed '${seen}', not the stripped token"
+assert_in "$out" "HTTP 401" "401: the status is not reported"
+assert_in "$out" "the token itself, not a grant" \
+    "401: it is not distinguished from a permission problem"
+assert_in "$out" "40 characters, classic PAT (ghp_)" \
+    "401: the token shape that would identify a truncated secret is not reported"
+# The stray space is the single most likely cause and the cheapest to fix, so
+# it is called out by name rather than left to be inferred from a length.
+assert_in "$out" "carries 3 whitespace character(s) around it" \
+    "401: surrounding whitespace in the stored secret was not reported"
+# The shape is all that may be said about it.
+assert_not_in "$out" "aaaaaaaa" "401: the token value leaked into the output"
+# A grant problem must NOT claim the token is broken.
+assert_not_in "$out" "read access to EVERY repository" \
+    "401: a rejected token was reported as a missing grant as well"
+
 # --- a release asset the token cannot see is reported as a missing grant ------
 
 case_dir="$test_root/releases-404"

@@ -23,7 +23,11 @@ source "$BUILDROOT/files/scripts/baked_artifacts.sh"
 
 [ -s "$TOKEN_FILE" ] \
     || { echo "no build token at $TOKEN_FILE: pass --secret id=github_token" >&2; exit 1; }
-token="$(tr -d '\r\n' < "$TOKEN_FILE")"
+# All whitespace, not just newlines: a GitHub token contains none, and a
+# secret pasted with a stray space or CR is rejected as HTTP 401 Bad
+# Credentials - indistinguishable from a revoked token unless it is ruled out
+# here.
+token="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 
 mkdir -p "$OUTPUT_DIR"
 
@@ -37,6 +41,32 @@ api_get() {
         -o "$body" \
         -w '%{http_code}' \
         "$url"
+}
+
+# A 401 is the token string itself, not a grant, so the only useful thing to
+# say about it is its shape - and that cannot be the value. A GitHub token has
+# no whitespace in it, so surrounding whitespace is stripped above rather than
+# reported; what is left is how long it is and which scheme it announces, which
+# is enough to tell a truncated or mis-pasted secret from a revoked one.
+# Printed only when something was actually rejected, so a healthy build says
+# nothing about the credential at all.
+describe_token() {
+    local file="$1" what="$2" raw value scheme
+    raw="$(cat "$file")"
+    value="$(tr -d '[:space:]' < "$file")"
+    if [ "${#raw}" -ne "${#value}" ]; then
+        echo "  ${what}: the stored secret carries $(( ${#raw} - ${#value} )) whitespace character(s) around it - strip them where it is stored" >&2
+    fi
+    case "$value" in
+        ghp_*)        scheme="classic PAT (ghp_)" ;;
+        github_pat_*) scheme="fine-grained PAT (github_pat_) - CANNOT read ghcr" ;;
+        gho_*)        scheme="OAuth app token (gho_)" ;;
+        ghs_*)        scheme="Actions GITHUB_TOKEN (ghs_)" ;;
+        ghu_*)        scheme="user-to-server token (ghu_)" ;;
+        *_*)          scheme="unrecognised scheme ${value%%_*}_" ;;
+        *)            scheme="no scheme prefix at all - not a GitHub token" ;;
+    esac
+    echo "  ${what}: ${#value} characters, ${scheme}" >&2
 }
 
 declare -a failures=()
@@ -103,7 +133,13 @@ if [ "${#failures[@]}" -gt 0 ]; then
     echo "${#failures[@]} baked release asset(s) could not be fetched:" >&2
     printf '  - %s\n' "${failures[@]}" >&2
     echo >&2
-    echo "The build token needs read access to EVERY repository above." >&2
+    if printf '%s\n' "${failures[@]}" | grep -q 'HTTP 40[34]'; then
+        echo "The build token needs read access to EVERY repository above." >&2
+    fi
+    if printf '%s\n' "${failures[@]}" | grep -q 'HTTP 401'; then
+        echo "A 401 is the token itself, not a grant - check it was stored whole:" >&2
+        describe_token "$TOKEN_FILE" "release-asset token"
+    fi
     exit 1
 fi
 

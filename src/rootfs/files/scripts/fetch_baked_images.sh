@@ -59,9 +59,24 @@ trap 'rm -f "$authfile"' EXIT
 # nothing about package access, and the per-image failures below are where a
 # missing grant actually shows up.
 echo "logging in to ghcr.io with ${registry_token_source}"
-if ! tr -d '\r\n' < "$registry_token_file" \
+# All whitespace, not just newlines: see fetch_private_releases.sh.
+if ! tr -d '[:space:]' < "$registry_token_file" \
         | skopeo login --authfile "$authfile" --username oauth2 --password-stdin ghcr.io; then
-    echo "skopeo could not log in to ghcr.io: ${registry_token_source} is invalid or expired" >&2
+    echo "skopeo could not log in to ghcr.io: ${registry_token_source} was rejected." >&2
+    echo "The username is a constant and need not match the token owner, so this" >&2
+    echo "is the token string itself - check it was stored whole:" >&2
+    raw="$(cat "$registry_token_file")"
+    value="$(tr -d '[:space:]' < "$registry_token_file")"
+    if [ "${#raw}" -ne "${#value}" ]; then
+        echo "  the stored secret carries $(( ${#raw} - ${#value} )) whitespace character(s) around it - strip them where it is stored" >&2
+    fi
+    case "$value" in
+        ghp_*)        echo "  ${#value} characters, classic PAT (ghp_)" >&2 ;;
+        github_pat_*) echo "  ${#value} characters, fine-grained PAT - CANNOT read ghcr" >&2 ;;
+        ghs_*)        echo "  ${#value} characters, Actions GITHUB_TOKEN - cannot read these packages" >&2 ;;
+        *_*)          echo "  ${#value} characters, unrecognised scheme ${value%%_*}_" >&2 ;;
+        *)            echo "  ${#value} characters, no scheme prefix - not a GitHub token" >&2 ;;
+    esac
     exit 1
 fi
 
