@@ -8,12 +8,16 @@ set -euo pipefail;
 # SOURCE_DATE_EPOCH
 
 # private
-BUILDROOT="/buildroot";
+BUILDROOT="${BUILDROOT:-/buildroot}";
 
 # init loggggging;
-source "$BUILDROOT/files/scripts/log.sh";
+# create_base_system.sh sources log.sh. Sourcing log.sh twice fails: it unsets
+# its own source check on the first load.
+source "$BUILDROOT/files/scripts/create_base_system.sh";
 
 function cleanup_rootfs() {
+    # Fetching via APT_MIRROR must not leak that URL into the shipped image.
+    restore_official_apt_sources_if_mirrored;
     log_info "cleaning up rootfs";
     rm -rf "${OUTPUTDIR}/kernel_deb";
     # best-effort removal of heavy toolchain packages only; keep core dev libs (libc6-dev, linux-libc-dev, etc.)

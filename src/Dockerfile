@@ -5,28 +5,11 @@ FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d31
 
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
 ARG SOURCE_DATE_EPOCH=1783987200
-RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
-    && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
-    && printf '%s\n' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble main universe' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble-updates main universe' \
-        'deb http://security.ubuntu.com/ubuntu/ noble-security main universe' \
-        > /etc/apt/sources.list \
-    && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
-        "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
-    && attempt=1 \
-    && until apt-get update -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 6 ]; then exit 1; fi; \
-        echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
-        attempt=$((attempt + 1)); \
-        sleep 15; \
-    done \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        wget gcc make build-essential debootstrap gettext \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+ADD general/files/scripts/apt_snapshot_bootstrap.sh /usr/local/sbin/apt-snapshot-bootstrap
+ARG APT_MIRROR=
+RUN chmod 0755 /usr/local/sbin/apt-snapshot-bootstrap \
+    && /usr/local/sbin/apt-snapshot-bootstrap \
+        wget gcc make build-essential debootstrap gettext
 
 ARG PROVIDER_CONFIG_DST=/sp
 ARG VERSION_CODENAME=noble
@@ -486,6 +469,9 @@ RUN SP_BOOT_GATE_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_boot_g
 # cleanup apt lists and policy-rc.d
 RUN rm -f ${OUTPUTDIR}/usr/sbin/policy-rc.d
 ADD rootfs/files/scripts/cleanup_rootfs.sh /buildroot/files/scripts/
+ARG APT_MIRROR=
+ARG VERSION_CODENAME=noble
+ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
 RUN --security=insecure /buildroot/files/scripts/cleanup_rootfs.sh
 ### End rootfs ###
 
@@ -503,6 +489,7 @@ FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d31
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
 ARG SOURCE_DATE_EPOCH=1783987200
+ARG APT_MIRROR=
 ARG ROOTFS_UUID=9d8ae77c-0f99-4b4c-a919-0de57b426ced
 ARG ROOTFS_DIR_HASH_SEED=7ebf1975-28bf-544d-948f-5bb483eff52e
 ARG ROOTFS_VERITY_UUID=0ff7f592-c526-46f7-83d5-f47ad3f69e89
@@ -516,31 +503,12 @@ ARG BIOS_PART_GUID=f4958893-2686-4bca-8251-1499197a2774
 ARG ESP_PART_GUID=58f79298-702d-4a8b-b53c-73a76da19e77
 ARG ROOTFS_PART_GUID=ec6a4d3f-0f19-47df-9c1f-8f221bbf175b
 ARG ROOTFS_HASH_PART_GUID=672b89b6-76c3-45a5-af55-0a401f2d5a6f
-RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
-    && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
-    && printf '%s\n' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble main universe' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble-updates main universe' \
-        'deb http://security.ubuntu.com/ubuntu/ noble-security main universe' \
-        > /etc/apt/sources.list \
-    && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
-        "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
-    && rm -rf /var/lib/apt/lists/* \
-    && attempt=1 \
-    && until apt-get update -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 6 ]; then exit 1; fi; \
-        echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
-        attempt=$((attempt + 1)); \
-        sleep 15; \
-    done \
-    && apt-get install -y --no-install-recommends \
+ADD general/files/scripts/apt_snapshot_bootstrap.sh /usr/local/sbin/apt-snapshot-bootstrap
+RUN chmod 0755 /usr/local/sbin/apt-snapshot-bootstrap \
+    && /usr/local/sbin/apt-snapshot-bootstrap \
         cryptsetup-bin dosfstools e2fsprogs faketime gdisk gettext-base \
         grub-pc-bin grub-efi-amd64-bin grub2-common kpartx mtools util-linux \
-        zstd \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+        zstd
 
 ARG OUTPUTROOT=/output
 ARG OUTPUTDIR=${OUTPUTROOT}/rootfs
