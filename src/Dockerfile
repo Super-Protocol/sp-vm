@@ -315,6 +315,12 @@ ADD rootfs/tests/test_pki_authority_sync.sh /buildroot/tests/test_pki_authority_
 ADD rootfs/tests/fixtures/sp-health-redaction /buildroot/tests/fixtures/sp-health-redaction
 RUN chmod 0755 /buildroot/tests/test_pki_authority_sync.sh
 RUN SP_PKI_SYNC_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_pki_authority_sync.sh
+# SUP-981: the CA discovery half of the same publisher's contract. Separate
+# file, same installed-rootfs run: the record it publishes is the only thing
+# that tells an operator which of four discovery failures a node hit.
+ADD rootfs/tests/test_pki_authority_sync_ca_discovery.sh /buildroot/tests/test_pki_authority_sync_ca_discovery.sh
+RUN chmod 0755 /buildroot/tests/test_pki_authority_sync_ca_discovery.sh
+RUN SP_PKI_SYNC_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_pki_authority_sync_ca_discovery.sh
 ADD rootfs/tests/test_sp_boot_attempt.sh /buildroot/tests/test_sp_boot_attempt.sh
 ADD rootfs/tests/test_boot_gate_helpers.sh /buildroot/tests/test_boot_gate_helpers.sh
 RUN chmod 0755 /buildroot/tests/test_sp_boot_attempt.sh /buildroot/tests/test_boot_gate_helpers.sh

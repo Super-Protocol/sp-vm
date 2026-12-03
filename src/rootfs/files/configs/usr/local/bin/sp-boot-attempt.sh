@@ -31,7 +31,19 @@
 #                      [--action <what is being attempted>]
 #                      [--impact <console line>]...
 #                      [--detail <"label: value" console line>]...
+#                      [--retry-exit-code <n>]...
 #                      -- <command> [args...]
+#
+# SUP-982: --retry-exit-code is how a command says "not yet" rather than
+# "broken". Some decisions legitimately take longer than one bounded attempt -
+# pki-vm-mode's seed rule has to observe ten minutes of quiet on a 180 second
+# attempt budget - and the way to get that time without raising
+# TimeoutStartSec is to spend it across attempts. A command that has not
+# finished deciding exits with a code it declared here, and this runner reports
+# the attempt as STILL ATTEMPTING with a short console line instead of as a
+# failure with the full block. It still exits non-zero, so Restart=on-failure
+# keeps firing and the retry still belongs to systemd. A unit that declares no
+# retry code behaves exactly as it did before the flag existed.
 #
 # Prototype: pki-authority-sync.sh (SUP-372), which is the unit this pattern was
 # first proven on and is kept on its own copy for now - converging it onto this
@@ -46,7 +58,13 @@ attempt_timeout=""
 action=""
 declare -a impact_lines=()
 declare -a detail_lines=()
+declare -a retry_exit_codes=()
 declare -a attempt_cmd=()
+
+# The class every retry-code attempt publishes. Stable on purpose: it is the
+# console throttle's key, so a reason that embeds the elapsed seconds would make
+# every repeat look like new information.
+readonly retry_reason_class="retry-pending"
 
 die_usage() {
     # A malformed ExecStart would otherwise retry forever with its complaint on
@@ -65,6 +83,7 @@ while (( $# )); do
         --action) action="${2-}"; shift 2 || die_usage "--action needs a value" ;;
         --impact) impact_lines+=("${2-}"); shift 2 || die_usage "--impact needs a value" ;;
         --detail) detail_lines+=("${2-}"); shift 2 || die_usage "--detail needs a value" ;;
+        --retry-exit-code) retry_exit_codes+=("${2-}"); shift 2 || die_usage "--retry-exit-code needs a value" ;;
         --) shift; attempt_cmd=("$@"); break ;;
         *) die_usage "unknown option '$1'" ;;
     esac
@@ -73,6 +92,20 @@ done
 [[ -n "$unit_name" ]] || die_usage "--unit is required"
 [[ "$attempt_timeout" =~ ^[0-9]+$ ]] || die_usage "--timeout must be a number of seconds"
 (( ${#attempt_cmd[@]} )) || die_usage "no command given after --"
+for retry_code in ${retry_exit_codes[@]+"${retry_exit_codes[@]}"}; do
+    [[ "$retry_code" =~ ^[0-9]+$ ]] \
+        || die_usage "--retry-exit-code must be an exit status, got '$retry_code'"
+    # 0 already means success. 124 and 137 are `timeout`'s verdicts and 143 is
+    # the TERM this script traps - all three ARE the SUP-370 failure mode,
+    # something that answers but never finishes, and a unit that could downgrade
+    # them to a quiet retry would silence the exact state this runner exists to
+    # surface.
+    case "$retry_code" in
+        0|124|137|143)
+            die_usage "--retry-exit-code $retry_code is reserved: 0 is success and 124/137/143 are the unbounded-attempt verdicts"
+            ;;
+    esac
+done
 [[ -n "$action" ]] || action="${unit_name%.service}"
 
 readonly slug="${unit_name%.service}"
@@ -255,6 +288,32 @@ console_wants_full_block() {
     return 1
 }
 
+# SUP-982: the command declared this code as "not finished deciding yet".
+is_retry_exit_code() {
+    local candidate="$1" declared
+    for declared in ${retry_exit_codes[@]+"${retry_exit_codes[@]}"}; do
+        [[ "$declared" == "$candidate" ]] && return 0
+    done
+    return 1
+}
+
+# One short line, never the block. The block exists to tell an operator which
+# cause to go and fix; a retry has no cause to fix, and printing ~25 lines plus
+# the --impact text ("nothing behind this unit can start") on every healthy
+# deployment would make the ordinary case indistinguishable from an incident -
+# on a -release guest, where the console is the only diagnostic channel there
+# is. What the attempt itself said goes to the journal, as always.
+#
+# It costs one console line per attempt, the same steady-state volume as the
+# "still failing" line, and it keeps the throttle key up to date so that a real
+# failure arriving after a run of retries still prints its full block.
+report_retry() {
+    local reason="$1"
+    printf '%s\n' "[${slug}] waiting (attempt ${attempt}): $(sanitize "$reason")" >&2
+    console_say "[${slug}] waiting (attempt ${attempt}): $(sanitize "$reason")"
+    printf '%s\n' "$retry_reason_class" >"$last_reason_file" 2>/dev/null || true
+}
+
 report_failure() {
     local reason="$1" reason_class="$2" line
     local -a lines=(
@@ -371,6 +430,24 @@ if (( rc == 0 )); then
     rm -f "$last_reason_file" 2>/dev/null || true
     log "attempt ${attempt} succeeded after ${elapsed}s"
     exit 0
+fi
+
+# SUP-982: a declared retry code is not a verdict on this unit, so the record
+# stays `attempting` - which is what it already said while the attempt was
+# running, and what makes :9180 roll the node up as `booting` rather than
+# `degraded`. The publisher that knows WHY the decision is not made yet says so
+# in its own record; this one only says that an attempt is still owed.
+#
+# Never exit 0 here: RemainAfterExit=yes would treat the unit as started and
+# the Restart=on-failure loop that is doing the waiting would stop. The code is
+# passed through rather than flattened to 1, so `systemctl status` names the
+# retry instead of an anonymous failure.
+if is_retry_exit_code "$rc"; then
+    reason="${action} is not decided yet and asked to be retried (exit ${rc} after ${elapsed}s)"
+    write_state attempting "$reason" "$rc" "$retry_reason_class"
+    report_retry "$reason"
+    log "attempt ${attempt} is not decided yet after ${elapsed}s; systemd retries"
+    exit "$rc"
 fi
 
 # 124 is `timeout`'s verdict; 137 means the command ignored SIGTERM and was

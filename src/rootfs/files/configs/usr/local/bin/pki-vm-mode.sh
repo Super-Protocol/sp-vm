@@ -14,6 +14,20 @@
 # would turn an ordinary ordering race into a console block on every boot. One
 # bounded wait per attempt keeps the normal case silent and still lets systemd
 # own the retry when the archive is really gone.
+#
+# SUP-982: a self-assembly seed has a THIRD outcome besides "wrote a mode" and
+# "failed". While it is observing the 10-minute quiet window that lets it create
+# a swarm, the helper writes no mode and exits 75 (EX_TEMPFAIL). That window
+# does not fit in one 180s attempt and nothing here sleeps through it: the
+# window accumulates across attempts, and the retry is the unit's existing
+# Restart=on-failure/RestartSec=30 loop, the same SUP-375 contract as every
+# other outcome (docs/09-self-assembly.md, D3 "As implemented").
+#
+# The unit declares that code with `--retry-exit-code 75`, so sp-boot-attempt.sh
+# reports it as `attempting`/`retry-pending` plus one console line rather than as
+# a failure with the full block. Changing the code here without changing the
+# unit would make every healthy fresh deployment look like an incident for ten
+# minutes.
 
 set -uo pipefail
 
