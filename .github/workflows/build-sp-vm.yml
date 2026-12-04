@@ -40,6 +40,8 @@ on:
         options:
           - none
           - diagnostics
+          - failfast
+          - coldwarm
           - drills
 jobs:
   build-asset:
@@ -283,7 +285,7 @@ jobs:
           docker info --format '{{.ServerVersion}}'
 
       - name: Create the persistent builder
-        if: ${{ inputs.drill-mode == 'drills' }}
+        if: ${{ inputs.drill-mode != 'none' && inputs.drill-mode != 'diagnostics' }}
         run: |
           set -eu
           cat .github/buildkitd.toml
@@ -300,7 +302,7 @@ jobs:
           docker buildx inspect sp-vm-builder
 
       - name: Resolve the live addresses of the archive hosts
-        if: ${{ inputs.drill-mode == 'drills' }}
+        if: ${{ inputs.drill-mode == 'drills' || inputs.drill-mode == 'coldwarm' }}
         run: |
           set -eu
           : > live-hosts.txt
@@ -312,7 +314,7 @@ jobs:
           cat live-hosts.txt
 
       - name: Drill 1 - cold build against the live service
-        if: ${{ inputs.drill-mode == 'drills' }}
+        if: ${{ inputs.drill-mode == 'drills' || inputs.drill-mode == 'coldwarm' }}
         run: |
           set -eu
           mapfile -t live_hosts < live-hosts.txt
@@ -336,7 +338,7 @@ jobs:
           cd out-cold && sha256sum --check rootfs.tar.sha256 && cat rootfs.tar.sha256
 
       - name: Drill 2 - warm build with the archive hosts blackholed
-        if: ${{ inputs.drill-mode == 'drills' }}
+        if: ${{ inputs.drill-mode == 'drills' || inputs.drill-mode == 'coldwarm' }}
         run: |
           set -eu
           SECONDS=0
@@ -366,7 +368,7 @@ jobs:
           cat out-warm/rootfs.tar.sha256
 
       - name: Drill 3 - fail fast with only the snapshot service blackholed
-        if: ${{ inputs.drill-mode == 'drills' }}
+        if: ${{ inputs.drill-mode == 'drills' || inputs.drill-mode == 'failfast' }}
         run: |
           set -u
           SECONDS=0
@@ -393,7 +395,7 @@ jobs:
             || { echo "took ${elapsed}s, the budget is 60s"; exit 1; }
 
       - name: Collect the evidence
-        if: ${{ always() && inputs.drill-mode == 'drills' }}
+        if: ${{ always() && inputs.drill-mode != 'none' && inputs.drill-mode != 'diagnostics' }}
         uses: actions/upload-artifact@v4
         with:
           name: sup1007-drill-evidence
