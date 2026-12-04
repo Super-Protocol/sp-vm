@@ -931,6 +931,19 @@ change, and the one-click flow does not work without it.
   one bounded attempt of up to 840s, which is why it is its own unit rather
   than more work inside `swarm-init`'s budget (SUP-375).
 
+  **Measured by QA on `build-517-release`, on real Azure confidential VMs:**
+  **149s** on TDX (`Standard_DC8es_v6`) and **184s** on SEV-SNP
+  (`Standard_DC8as_v5`), both with a 300 GB Premium SSD state disk — 18% and
+  22% of the cap. On an operator config it is **0s**, because `swarm-init`
+  queues nothing when every `tags.*` is pinned.
+
+  The caveat belongs to SUP-984, not here: those numbers are a **P20** disk,
+  which is what `azure-test` and `azure-prod` run. A one-click template that
+  provisions 100 GB gets **P10** — a quarter of the IOPS and two thirds of the
+  throughput — so the import there will be materially slower than 149s. The
+  state disk size is therefore a template parameter to pin deliberately, not
+  one to let the 840s cap discover.
+
 That saving is **not** automatic, and it was the point of SUP-987
 (`swarm-cloud#322`, merged as `077ba74c`): three of the five images used to be
 nearly identical in size while sharing almost no layers, which was a build-cache
@@ -1010,6 +1023,24 @@ before it reads a single legacy field (D1), and the legacy body is not edited.
 | GCP | `scripts/gcp/run_custom_conf_vm.sh`, operator-written config in the same two shapes | byte-for-byte as today | same |
 | Bare metal / on-premise | `provider_config` disk mounted by the initramfs (`provider-config.sh:6-8`) | byte-for-byte as today | same; the delivery path is not touched |
 | Azure one-click (new) | `caDiscovery: peers` + `peers` + `seed` + `bootstrap_before` | new branch | — |
+
+### What makes a `-release` build testable from outside
+
+Worth writing down because the first SUP-983 QA brief got it wrong: a
+`-release` guest has **no ssh and no readable journal**
+(`usr/local/bin/sp-boot-attempt.sh` says so in its own header), so any brief
+that asks for `/var/log/...` or `/etc/swarm/...` from outside the guest is
+asking for something unobtainable without falling back to a debug build — and a
+debug build has a different launch measurement, so it cannot stand in.
+
+What makes it testable is SUP-376: `sp-boot-attempt.sh` publishes each unit's
+verdict *and its elapsed seconds* into a health record that
+`:9180/api/v1/nodeHealth` serves on any build. Every duration quoted above came
+from there rather than from a log file. One residual limit to be honest about:
+that surface proves the *behaviour* — that the import ran and how long it took —
+not the contents of a log line, so "the tag resolved to `pin-077ba74c`" is
+established by `baked_artifacts.sh` and by the import happening at all, not by
+reading `swarm-init.log`.
 
 ### Regression tests that prove it
 
