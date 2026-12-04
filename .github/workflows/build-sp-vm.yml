@@ -27,6 +27,11 @@ on:
         type: boolean
         default: false
         description: Upload image to GCP bucket and create compute image
+      no-cache:
+        required: false
+        type: boolean
+        default: false
+        description: Ignore the persistent build cache (use after a pin bump)
 jobs:
   build-asset:
     runs-on: ${{ inputs.runs-on }}
@@ -78,23 +83,38 @@ jobs:
             "https://api.github.com/repos/Super-Protocol/swarm-cloud/releases/assets/${asset_id}"
           printf '%s  %s\n' "$SWARM_DB_SCHEMA_SHA256" swarm-db-schema/schema.yaml | sha256sum --check -
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Set SP_VM_IMAGE_VERSION variable
         run: |
           echo "SP_VM_IMAGE_VERSION=build-${{ github.run_number }}-${{ inputs.build-type }}" >> "$GITHUB_ENV"
 
-      - name: Setup builder
+      # One builder, reused across runs, so the BuildKit cache survives the job
+      # (SUP-1007). This replaces docker/setup-buildx-action, which created a
+      # fresh builder-<uuid> per run and deleted it on the way out: every build
+      # was cold, and the 30-minute rootfs layer re-downloaded the whole pinned
+      # Ubuntu snapshot - which is what made an outage of snapshot.ubuntu.com
+      # able to stop a release.
+      #
+      # Cache keys worth knowing before editing src/Dockerfile:
+      #   - ARG SP_VM_BUILD_TYPE is declared before create_base_system.sh runs,
+      #     so debug and release keep separate entries for that layer and each
+      #     needs its own cold build after a pin bump.
+      #   - ARG SP_VM_IMAGE_VERSION is declared after it, so the per-run version
+      #     does not invalidate anything before it. Do not move either one.
+      - name: Set up the persistent builder
         run: |
-          if docker buildx inspect insecure-builder >/dev/null 2>&1; then
-              echo "Builder is already created";
-              exit 0;
+          set -eu
+          if docker buildx inspect sp-vm-builder >/dev/null 2>&1; then
+            echo "Reusing sp-vm-builder; its cache carries over from earlier builds"
+          else
+            echo "Creating sp-vm-builder (first build on this runner is cold)"
+            docker buildx create \
+              --name sp-vm-builder \
+              --driver docker-container \
+              --buildkitd-flags '--allow-insecure-entitlement security.insecure' \
+              --config .github/buildkitd.toml \
+              --bootstrap
           fi
-          docker buildx create \
-              --use \
-              --name insecure-builder \
-              --buildkitd-flags '--allow-insecure-entitlement security.insecure';
+          docker buildx du --builder sp-vm-builder | tail -2
 
       # SUP-983: the private runtime artifacts baked into the image are fetched
       # inside the build, so the credentials go in as BuildKit secrets rather
@@ -137,6 +157,8 @@ jobs:
         run: |
           docker buildx build \
               -t sp-vm \
+              --builder sp-vm-builder \
+              ${{ inputs.no-cache && '--no-cache' || '' }} \
               --allow security.insecure \
               --build-context swarm_db_schema=./swarm-db-schema \
               --secret "id=github_token,src=github_token" \

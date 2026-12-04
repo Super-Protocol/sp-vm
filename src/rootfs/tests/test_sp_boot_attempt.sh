@@ -125,6 +125,13 @@ case "$SP_TEST_BEHAVIOUR" in
         echo "ERROR: wrote /etc/swarm/swarm_node_env and ghs_ok" >&2
         exit 3
         ;;
+    retry)
+        # SUP-982: pki-vm-mode's seed rule while the quiet window is still
+        # open. It writes no output file and exits 75, which means "ask me
+        # again", not "I am broken".
+        echo "no peer serves a CA; 90s of 600s of quiet observed"
+        exit 75
+        ;;
     leak)
         # Shapes that must be caught line by line, outside any PEM block, with
         # the ordinary error kept. The unterminated BEGIN comes last on purpose:
@@ -167,6 +174,7 @@ run_attempt() {
         "$runner" \
             --unit demo-gate.service \
             --timeout "$attempt_timeout" \
+            ${SP_TEST_RETRY_EXIT_CODE:+--retry-exit-code "$SP_TEST_RETRY_EXIT_CODE"} \
             --action "the demo attempt" \
             --impact "Nothing behind this unit can start." \
             --detail "config:    /sp/swarm/config.yaml" \
@@ -189,10 +197,19 @@ usage_rejects --unit demo-gate.service -- /bin/true
 usage_rejects --unit demo-gate.service --timeout infinity -- /bin/true
 usage_rejects --unit demo-gate.service --timeout 10
 usage_rejects --timeout 10 -- /bin/true
+# SUP-982: a retry code that is not an exit status, and the four codes no unit
+# may ever declare as a retry. 0 is success; 124 and 137 are `timeout`'s
+# verdicts and 143 is the trapped TERM - all three ARE the SUP-370 failure mode,
+# and a unit able to downgrade them to a quiet retry would silence the one state
+# this runner exists to surface.
+usage_rejects --unit demo-gate.service --timeout 10 --retry-exit-code yes -- /bin/true
+for reserved in 0 124 137 143; do
+    usage_rejects --unit demo-gate.service --timeout 10 --retry-exit-code "$reserved" -- /bin/true
+done
 # Restart=on-failure would retry a malformed ExecStart forever, and a -release
 # guest has no stderr an operator can read: the complaint has to reach the
 # console or the node fails silently on a packaging mistake.
-[[ "$(grep -c 'sp-boot-attempt. ERROR' "$usage_console")" == "4" ]] \
+[[ "$(grep -c 'sp-boot-attempt. ERROR' "$usage_console")" == "9" ]] \
     || fail "a usage error did not reach the console: $(cat "$usage_console")"
 grep -q 'demo-gate.service' "$usage_console" \
     || fail "the console does not say which unit was misconfigured"
@@ -226,6 +243,78 @@ grep -q 'config:    /sp/swarm/config.yaml' "$bad_dir/console" \
     || fail "the console lost the --detail lines"
 grep -q 'chain generation refused: unknown CA' "$bad_dir/console" \
     || fail "the console does not carry the attempt's own error"
+
+# --- SUP-982: a declared retry code is "not yet", not a failure ---
+
+# This is the ordinary path of a fresh self-assembly deployment: the seed spends
+# ten minutes asking to be retried while it observes its quiet window. Reported
+# as a failure, every healthy deployment would look like an incident on the one
+# channel a -release guest has.
+retry_dir="$test_root/retry-declared"
+make_case "$retry_dir"
+SP_TEST_RETRY_EXIT_CODE=75 run_attempt "$retry_dir" retry \
+    && fail "a retry-code attempt exited 0; RemainAfterExit=yes would stop the retry loop"
+retry_json="$(state_of "$retry_dir")"
+grep -q '"state": "attempting"' "$retry_json" \
+    || fail "a declared retry code did not keep the record attempting: $(cat "$retry_json")"
+! grep -q '"state": "failed"' "$retry_json" \
+    || fail "a declared retry code published a failure"
+grep -q '"reason_class": "retry-pending"' "$retry_json" \
+    || fail "a declared retry code did not publish the stable retry class"
+grep -q '"exit_code": 75' "$retry_json" \
+    || fail "the retry code is missing from the health state"
+# No ttl_sec is written by this runner, so an `attempting` record never goes
+# stale and :9180 rolls the node up as `booting` - the right verdict for a node
+# that is still deciding.
+! grep -q 'ttl_sec' "$retry_json" \
+    || fail "this runner is not supposed to publish a ttl; a stale attempting record would read as degraded"
+
+! grep -q 'FAILED' "$retry_dir/console" \
+    || fail "a declared retry code printed the failure banner: $(cat "$retry_dir/console")"
+! grep -q 'Nothing behind this unit can start' "$retry_dir/console" \
+    || fail "a declared retry code printed the --impact lines"
+grep -q 'waiting (attempt 1)' "$retry_dir/console" \
+    || fail "a declared retry code said nothing on the console: $(cat "$retry_dir/console")"
+(( $(grep -c . "$retry_dir/console") == 1 )) \
+    || fail "a declared retry code wrote more than one console line: $(cat "$retry_dir/console")"
+
+# A real failure arriving after a run of retries must still print its full
+# block: the throttle is keyed on the reason class, so the retry path has to
+# keep that key up to date or the block is suppressed as a repeat.
+SP_TEST_CONSOLE_FULL_ATTEMPTS=0 SP_TEST_RETRY_EXIT_CODE=75 \
+    run_attempt "$retry_dir" reject && fail "a failing attempt exited 0"
+grep -q 'demo-gate.service FAILED (attempt 2)' "$retry_dir/console" \
+    || fail "a real failure after a retry was suppressed as a repeat: $(cat "$retry_dir/console")"
+grep -q '"reason_class": "exit-3"' "$retry_json" \
+    || fail "the real failure did not replace the retry record"
+
+# --- SUP-982: without the flag, 75 is an ordinary failure ---
+
+# The flag is opt-in, and that is the whole compatibility claim: swarm-init,
+# pki-cert-init and pki-authority-sync declare no retry code and must keep
+# reporting every non-zero exit exactly as they did before it existed.
+no_flag_dir="$test_root/retry-undeclared"
+make_case "$no_flag_dir"
+run_attempt "$no_flag_dir" retry && fail "an undeclared 75 exited 0"
+no_flag_json="$(state_of "$no_flag_dir")"
+grep -q '"state": "failed"' "$no_flag_json" \
+    || fail "without the flag, 75 must still be a failure: $(cat "$no_flag_json")"
+grep -q '"reason_class": "exit-75"' "$no_flag_json" \
+    || fail "without the flag, 75 must still publish exit-75"
+grep -q 'demo-gate.service FAILED' "$no_flag_dir/console" \
+    || fail "without the flag, 75 must still print the failure block"
+grep -q 'Nothing behind this unit can start' "$no_flag_dir/console" \
+    || fail "without the flag, the --impact lines must still print"
+
+# A code the unit DID declare is the only one that is quiet: another non-zero
+# exit from the same unit is still a failure.
+other_dir="$test_root/retry-other-code"
+make_case "$other_dir"
+SP_TEST_RETRY_EXIT_CODE=75 run_attempt "$other_dir" reject && fail "exit 3 exited 0"
+grep -q '"reason_class": "exit-3"' "$(state_of "$other_dir")" \
+    || fail "declaring 75 as a retry code swallowed an unrelated exit 3"
+grep -q 'demo-gate.service FAILED' "$other_dir/console" \
+    || fail "declaring 75 as a retry code suppressed an unrelated failure block"
 
 # --- the SUP-370 failure mode itself: something that answers but never finishes ---
 

@@ -6,9 +6,12 @@
 CTO decides; stages 2+ implement.
 
 This chapter is a *design record*, not a description of shipped behaviour.
-Nothing in sections D1–D7 exists in the image today. Section 0 describes what
-exists, with a file and line reference for every claim; everything after it is a
-proposal.
+Section 0 describes what exists, with a file and line reference for every claim;
+everything after it was a proposal when this was written.
+
+**D1, D2 and D3 have since shipped** — SUP-981 and SUP-982 — and each of those
+sections carries an "as implemented" subsection naming what the code does and
+where it deviates. D4–D7 are still proposals.
 
 The goal is that a customer can create a Super Swarm from a single ARM/Bicep
 deployment: N confidential VMs created in parallel, with one static peer list,
@@ -175,6 +178,18 @@ Rules inside the new branch:
 `caDiscovery` key and `servers` derived from `swarm_db.peers` minus this node's
 own address, with `caBundle` omitted.
 
+`generate-swarm-db-config.sh` needs the same list for
+`memberlist.join_addresses`, and asks the helper
+(`swarm-db-join-addresses`) rather than reading the config itself, so the gate
+is still read in exactly one place. On this path there is no
+`swarm_db.join_addresses` to render from — no orchestrator writes one — so the
+gossip bootstrap list is `swarm_db.peers` minus this node on the memberlist
+port: the same derivation as the PKI servers (`self_assembly_peer_addresses`),
+a different port. Rendering only the legacy field gave every node of a
+deployment an empty bootstrap list, so each one formed a single-node swarm while
+its PKI chain assembled normally (SUP-988) — the shape §"Why a fork is
+unrecoverable here" says nothing heals.
+
 ### Why this shape
 
 - **The gate is one key, and it is the only thing that can divert the
@@ -237,6 +252,42 @@ fingerprint check then all live in one package with one test suite, and
 `caBundle` simply becomes optional in `SwarmEnvSchema`
 (`tee-pki/packages/pki-sync-client/src/config.ts:15-31`). sp-vm renders the
 config and nothing else.
+
+### Accepted deviations from this decision, as implemented
+
+Recorded here because the record is what later work reads, and because both
+were deliberate rather than incidental.
+
+1. **The `networkID` comparison runs FIRST, not as step 4.** Step 3's five
+   checks are listed above as a sequence ending in the `mrEnclave` registry
+   lookup, and step 4 then asks about the extension. SUP-980 put the comparison
+   ahead of every other extension check
+   (`pki-sync-client/src/root-certificate-verifier.ts`,
+   `verifyRootCertificateTrust`). Two reasons. A root belonging to another
+   swarm is then always refused with the typed error — `ca-discovery-root-mismatch`
+   rather than whichever of the five it happened to fail first — which is the
+   whole point of naming the refusal. And the five checks short-circuit on an
+   `untrusted` network type, returning before any evidence work; a `networkID`
+   check placed after them would simply not run on an untrusted network.
+2. **`networkTypeFile` is MANDATORY whenever `requireNetworkID` is set.** On
+   the pinned path it is optional, and `resolveLocalNetworkType` defaults to
+   `untrusted` when it is absent — which skips TEE evidence verification
+   entirely. That default is safe behind an operator's pin and not safe behind
+   a peer-supplied root, so a discovering node must state its network type
+   instead of inheriting the default. `SyncClient` refuses the combination at
+   construction, before any peer is contacted.
+
+A third, smaller one, in sp-vm rather than tee-pki: **`networkID` is rendered
+into the `generate-chain` root entry for every provider that declares one**,
+not only for a self-assembly seed. A seed MUST have it — a root without the
+extension is refused by every joiner that discovered it, so the deployment
+would never assemble and every joiner would report
+`ca-discovery-root-mismatch`. Making it conditional on `caDiscovery` would have
+been the narrower change, but a pinned root is verified without the extension
+ever being read (SUP-980), so rendering it unconditionally costs an
+orchestrator-created swarm nothing and leaves it discoverable later. A config
+that declares no `networkID` still renders no extension, so no existing
+provider path can start failing on a field it never set.
 
 ### Confirmation: the root does not carry `networkID` today
 
@@ -367,6 +418,112 @@ failure is published to `/run/sp-health/` with its own `reason_class`:
   can distinguish "a cluster that has never existed" from "a cluster whose
   nodes all happen to be down right now", because that distinction is not
   observable from the network at all.
+
+### As implemented (SUP-982)
+
+The rule is `seed_rule_verdict`
+(`src/rootfs/files/configs/pki-service/scripts/pki_configure_helper.py`), a
+function of `seed`, `now` vs. `bootstrap_before` and the probe results, reached
+from the self-assembly branch SUP-981 added to `detect_swarm_pki_state`. Every
+row of the table below is a unit test over those three inputs, so the whole of
+D3 is checkable without an Azure deployment — the property `boot_guard_verdict`
+has on the OpenStack side (§0.5).
+
+Five things the decision needed that the decision itself does not say:
+
+**The quiet window accumulates across attempts; nothing sleeps through it.**
+`pki-vm-mode.service` makes one bounded attempt of 180 s under
+`TimeoutStartSec=240` (SUP-375), so a 600 s wait does not fit in one attempt and
+raising the timeout to make it fit would hand *every* node — self-assembling or
+not — a 14-minute boot gate. Instead the start of the current silence streak is
+kept in `/run/sp-seed-rule/quiet-since` and each attempt probes once: a peer that
+answers clears the streak, silence extends it, and `init` is resolved on the
+first attempt that finds ≥ 600 s of it. While the streak is short the helper
+writes **no** mode file and exits `75` (`EX_TEMPFAIL`), so
+`pki-cert-init.service` and `pki-authority-sync.service` both stay
+`ExecCondition`-skipped and the unit's existing
+`Restart=on-failure`/`RestartSec=30` loop owns the wait. That is the SUP-375
+contract applied unchanged, with no new timer and no new unit. It also samples
+better than a single sleep would: ~20 probe rounds spread over the window are
+~20 independent chances to see a peer that came back.
+
+**A retry is not a failure, and `sp-boot-attempt.sh` has to be told which code
+means which.** The runner treats every non-zero exit alike (`:367`,
+`:390-391`), so without a way to tell them apart the ten minutes an ordinary
+fresh deployment spends waiting would publish `state: failed`,
+`reason_class: exit-75` in `pki-vm-mode.json` — this unit's **gate** record,
+contradicting the `attempting` in `pki-seed-rule.json` — and print the full
+~25-line failure block, `--impact` lines included, on the one diagnostic
+channel a `-release` guest has. Every healthy deployment would read as an
+incident, on exactly the path SUP-984's QA inspects through the Azure boot
+diagnostics.
+
+So the runner gains an opt-in `--retry-exit-code <n>` (repeatable), and
+`pki-vm-mode.service` passes `--retry-exit-code 75`. On a declared code the
+runner writes `attempting` / `retry-pending`, prints one short
+`[pki-vm-mode] waiting (attempt N): ...` line, keeps the console throttle key
+up to date so a *real* failure arriving after a run of retries still prints its
+block, and exits with the code rather than `0` — `RemainAfterExit=yes` would
+otherwise treat the unit as started and stop the very loop that is doing the
+waiting. `0`, `124`, `137` and `143` are refused as retry codes: those are
+success and the unbounded-attempt verdicts, and a unit able to downgrade them to
+a quiet retry would silence the state the runner exists to surface. A unit that
+declares no retry code behaves exactly as it did before the flag existed, which
+is the compatibility claim for the other three gate units.
+
+Because the runner publishes no `ttl_sec`, an `attempting` record never goes
+stale (tee-pki `node-health.ts`, `isStale`), so the rollup reads `booting` for
+as long as the window lasts — the correct verdict for a node that is still
+deciding.
+
+The streak lives in `/run`, which is tmpfs, so it cannot survive a reboot —
+required rather than incidental, because "has any peer served a CA *since this
+node booted*" is a per-boot question. It is validated by content, not existence:
+an empty or non-numeric sentinel means "no streak", the lesson
+`sp-node-serving-probe`'s `first-run` sentinel paid for. A sentinel that cannot
+be *written* is the safe direction — the window never completes, so the seed
+never creates a swarm — but it is also a state nothing else explains, so the
+published `reason` says so rather than leaving the node in `attempting` for the
+rest of its life with no cause named.
+
+**`swarm_db.bootstrap_before` is mandatory on a declared seed**, and parsed on
+every self-assembly node so a typo in a field the template renders identically
+everywhere fails on the first node to boot rather than on the one node whose
+decision needs it. A seed without a deadline is condition 2 removed, which is
+exactly the §0.4 hazard. A window more than 24 h wide is warned about and not
+refused: the field is the operator's to choose, and refusing would strand a
+cluster that is otherwise fine.
+
+**A probe that could not run is not silence.** Silence is the one observation
+that lets a seed create a swarm, so a missing or unusable `curl` would otherwise
+read as "no peer answered" on every peer at once — the exact input that forks a
+live cluster. A raised probe fails the whole decision, clears the streak so the
+window is not credited with time nothing was watching, and leaves the retry to
+systemd. An attempt systemd *kills* mid-probe is the one case that cannot clear
+anything, so the window is a best-effort observation of the network and
+condition 1 remains the only unconditional guarantee against a double `init`. The probed addresses come from the same derivation as the servers CA
+discovery is given (`self_assembly_peer_servers`), so the two cannot drift: a
+seed that probed an address discovery never asks, or skipped one it does, would
+decide on evidence about a different set of nodes than the one it is about to
+join.
+
+**Every outcome publishes its class** to `/run/sp-health/pki-seed-rule.json` —
+`seed-not-declared`, `bootstrap-window-closed`, `peer-serves-ca`,
+`seed-quiet-window` (the only `attempting` one) and `seed-may-create-swarm` —
+plus one boolean per condition the rule *actually evaluated*, so the record never
+claims a check the rule short-circuited past. `gate` is **false**: the gate for
+`pki-vm-mode.service` is already published by `sp-boot-attempt` as
+`pki-vm-mode.json`, and a second gate record for one unit would make the rollup
+count it twice. No peer address reaches the record — `authority_servers` in
+`pki-authority-sync.json` already names them and `:9180` is plain HTTP on a port
+opened with no source restriction — so the addresses go to the console only.
+
+One addition to the residual risks below: the quiet window is measured on the
+same wall clock as condition 2, so a clock that steps *forward* mid-window
+shortens it. A clock that steps backwards restarts the streak rather than being
+credited with it. Both sit inside the clock risk already accepted here; a
+monotonic source would not help, because the rollback attack the risk is about
+needs a partition anyway.
 
 ### Failure modes
 

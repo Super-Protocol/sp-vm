@@ -4,8 +4,11 @@
 FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS rootfs_base
 
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
+ARG UBUNTU_SNAPSHOT_PROBE_PATH=pool/main/a/adduser/adduser_3.137ubuntu1_all.deb
 ARG SOURCE_DATE_EPOCH=1783987200
-RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
+ADD general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
+RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
+    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
@@ -16,14 +19,16 @@ RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
         > /etc/apt/sources.list \
     && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
         "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
+    && /buildroot/files/scripts/snapshot_preflight.sh \
     && attempt=1 \
-    && until apt-get update -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 6 ]; then exit 1; fi; \
+    && until apt-get update $snapshot_apt_options -o APT::Update::Error-Mode=any; do \
+        if [ "$attempt" -ge 3 ]; then exit 1; fi; \
         echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
         attempt=$((attempt + 1)); \
         sleep 15; \
     done \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install $snapshot_apt_options \
+        -y --no-install-recommends \
         wget gcc make build-essential debootstrap gettext \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -391,6 +396,12 @@ ADD rootfs/tests/test_pki_authority_sync.sh /buildroot/tests/test_pki_authority_
 ADD rootfs/tests/fixtures/sp-health-redaction /buildroot/tests/fixtures/sp-health-redaction
 RUN chmod 0755 /buildroot/tests/test_pki_authority_sync.sh
 RUN SP_PKI_SYNC_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_pki_authority_sync.sh
+# SUP-981: the CA discovery half of the same publisher's contract. Separate
+# file, same installed-rootfs run: the record it publishes is the only thing
+# that tells an operator which of four discovery failures a node hit.
+ADD rootfs/tests/test_pki_authority_sync_ca_discovery.sh /buildroot/tests/test_pki_authority_sync_ca_discovery.sh
+RUN chmod 0755 /buildroot/tests/test_pki_authority_sync_ca_discovery.sh
+RUN SP_PKI_SYNC_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_pki_authority_sync_ca_discovery.sh
 ADD rootfs/tests/test_sp_boot_attempt.sh /buildroot/tests/test_sp_boot_attempt.sh
 ADD rootfs/tests/test_boot_gate_helpers.sh /buildroot/tests/test_boot_gate_helpers.sh
 RUN chmod 0755 /buildroot/tests/test_sp_boot_attempt.sh /buildroot/tests/test_boot_gate_helpers.sh
@@ -607,6 +618,7 @@ COPY --from=rootfs_artifact /output/rootfs-artifacts/ /
 FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS image_builder
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
+ARG UBUNTU_SNAPSHOT_PROBE_PATH=pool/main/a/adduser/adduser_3.137ubuntu1_all.deb
 ARG SOURCE_DATE_EPOCH=1783987200
 ARG ROOTFS_UUID=9d8ae77c-0f99-4b4c-a919-0de57b426ced
 ARG ROOTFS_DIR_HASH_SEED=7ebf1975-28bf-544d-948f-5bb483eff52e
@@ -621,7 +633,9 @@ ARG BIOS_PART_GUID=f4958893-2686-4bca-8251-1499197a2774
 ARG ESP_PART_GUID=58f79298-702d-4a8b-b53c-73a76da19e77
 ARG ROOTFS_PART_GUID=ec6a4d3f-0f19-47df-9c1f-8f221bbf175b
 ARG ROOTFS_HASH_PART_GUID=672b89b6-76c3-45a5-af55-0a401f2d5a6f
-RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
+ADD general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
+RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
+    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
@@ -633,14 +647,15 @@ RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
         "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
     && rm -rf /var/lib/apt/lists/* \
+    && /buildroot/files/scripts/snapshot_preflight.sh \
     && attempt=1 \
-    && until apt-get update -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 6 ]; then exit 1; fi; \
+    && until apt-get update $snapshot_apt_options -o APT::Update::Error-Mode=any; do \
+        if [ "$attempt" -ge 3 ]; then exit 1; fi; \
         echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
         attempt=$((attempt + 1)); \
         sleep 15; \
     done \
-    && apt-get install -y --no-install-recommends \
+    && apt-get install $snapshot_apt_options -y --no-install-recommends \
         cryptsetup-bin dosfstools e2fsprogs faketime gdisk gettext-base \
         grub-pc-bin grub-efi-amd64-bin grub2-common kpartx mtools util-linux \
         zstd \

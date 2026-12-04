@@ -24,6 +24,11 @@ populated, the VM selects `normal` mode. SwarmDB addresses are also used as
 additional PKI endpoints on port `9443` when their hosts are not already
 listed in `pki_authority.servers`.
 
+A node created by a template instead of an orchestrator cannot be given a
+`caBundle` — nothing has created the root yet when its configuration is
+written. Such a node declares [CA discovery](#ca-discovery) and receives a peer
+list instead.
+
 ## Join Sequence
 
 ![Node join sequence](assets/node-join.svg)
@@ -54,6 +59,92 @@ confidential VM. Only then does the client contact the PKI Authority.
 After receiving a response, the PKI client compares the cryptographic SHA-256
 fingerprint of the returned root certificate with the root from the configured
 `caBundle`. This prevents an unnoticed substitution of the trust root.
+
+## CA Discovery
+
+An alternative to the pinned `caBundle` above, for a deployment that has no
+orchestrator to hand the CA around: N confidential VMs created in parallel from
+one template, with one static peer list. The design record is
+[Cluster Self-Assembly](09-self-assembly.md), D1 and D2.
+
+The configuration carries a gate and a peer list instead of a CA:
+
+```yaml
+pki_authority:
+  networkID: "9f1c0c5e-..."   # generated per deployment, never defaulted
+  caDiscovery: peers          # the gate
+
+swarm_db:
+  peers:                      # every node of this deployment, including this one
+    - "10.0.0.4:7946"
+    - "10.0.0.5:7946"
+    - "10.0.0.6:7946"
+  seed: true                  # on exactly one node of the deployment
+  bootstrap_before: "2026-12-02T18:35:00Z"
+```
+
+`swarm_db.seed` and `swarm_db.bootstrap_before` are the seed rule, which decides
+which node of the deployment may *create* the Swarm nobody is going to hand
+around: see [Self-assembly: the seed rule instead of a rewritten
+configuration](02-first-vm-bootstrap.md#self-assembly-the-seed-rule-instead-of-a-rewritten-configuration).
+A node without `seed: true` discovers and enrols, which is the rest of this
+section.
+
+`pki_authority.caDiscovery` is the only field that selects this path, and it
+exists in no configuration an orchestrator writes, so every existing
+deployment is unaffected by construction. A configuration that carries both
+surfaces — `caDiscovery` together with any of `caBundle`,
+`pki_authority.servers`, `swarm_db.join_addresses` or `swarm_db.bootstrap` — is
+**rejected**, not reconciled. `pki_authority.networkID` becomes mandatory here,
+because with no pinned bundle it is the only thing tying a discovered root to
+this Swarm.
+
+`swarm_db.peers` is rendered into `pki_authority.servers` of the sync-client
+configuration on port `9443`, with this node's own address removed when
+`swarm_db.advertise_addr` says what it is. That one list is both the peers
+discovery asks for a root and the authorities enrollment is then tried against.
+
+The fetch and every check live in `pki-sync-client`, not in guest shell:
+
+1. `GET https://<peer>:9443/api/v1/pki/certs/ca` from every listed peer, with
+   **TLS verification disabled for this one request**. The bundle being fetched
+   *is* the trust anchor, so it is verified by content, not by transport. A
+   peer that does not answer, or answers with anything other than exactly one
+   self-signed root, counts as silence.
+2. **If two peers serve roots with different SHA-256 fingerprints, the node
+   refuses.** It does not pick one, prefer the first, or prefer the lowest
+   address. Two roots in one deployment means the Swarm has already forked, and
+   because the arms have different Swarm keys as well as different roots,
+   nothing can ever merge them. A node that waits loudly is recoverable; a node
+   that guesses is not.
+3. The single remaining root goes through the same five checks as a pinned one
+   ([Root CA Verification Before Enrollment](#1-root-ca-verification-before-enrollment)),
+   **plus one**: the root must carry a `networkID` extension
+   ([`1.3.6.1.3.8888.5`](06-pki.md#certificate-extensions-and-oids)) equal to
+   this node's own `pki_authority.networkID`. A root without the extension is
+   refused on this path and only on this path — a pinned root predating the
+   extension keeps validating unchanged.
+4. Enrollment then proceeds exactly as with a pinned bundle, including the
+   fingerprint comparison of the Authority's response against the discovered
+   anchor.
+
+The five checks already prove, with no operator input, that the root was
+created inside a genuine Super Protocol confidential VM whose measurement is
+signed by Super Protocol's own key. The only property discovery loses is
+*which* Swarm, and the `networkID` extension plus the peer list restore it. One
+residual risk is worth stating plainly: `networkID` is not a secret, so an
+attacker who both knows a victim's `networkID` and can occupy one of the
+victim's listed peer addresses can serve a root that victim accepts. The second
+half is already hard — those addresses are inside the customer's own
+deployment — and the first half is why **a template must generate `networkID`
+per deployment and never default it**.
+
+A Swarm created on this path writes `networkID` into its own root at
+`generate-chain` time, which is what makes it discoverable. The value is
+rendered from `pki_authority.networkID` for every provider that declares one, so
+an orchestrator-created Swarm gets the extension too; a pinned bundle is
+verified without the extension ever being read, so it costs those Swarms
+nothing.
 
 ## 2. Creating the Node Key
 
@@ -191,7 +282,10 @@ in the `sp.unit-health/v1` record format (SUP-376):
 `state` is `attempting`, `ok` or `failed`. `reason` carries the per-attempt
 detail; `reason_class` is the stable grouping key for the same failure across
 attempts (`timeout`, `exit-<code>`, `signal`, `missing-client`,
-`http-403-unvalidated`, `http-<code>-refused`), which is what a health
+`http-403-unvalidated`, `http-<code>-refused`, and on the
+[CA discovery](#ca-discovery) path `ca-discovery-no-peer`,
+`ca-discovery-root-rejected`, `ca-discovery-root-mismatch`,
+`ca-discovery-root-conflict`), which is what a health
 aggregator should match on — `reason` embeds the elapsed seconds and moves every
 attempt. `/run` is tmpfs, so a reboot cannot leave a node looking synced before
 it has synced again. The units on the bootstrap path are bounded the same
@@ -269,6 +363,45 @@ block says the failure is terminal instead of reassuring the operator that
 systemd will retry. Only the three-digit status code crosses out of the log; the
 line itself is third-party text and stays where it was.
 
+### The four CA discovery reasons
+
+On the [CA discovery](#ca-discovery) path a plain `exit-1` says nothing about
+which of four different things went wrong, and each one asks a different thing
+of an operator:
+
+| `reason_class` | What happened | What to do |
+|---|---|---|
+| `ca-discovery-no-peer` | No listed peer served a root CA | Usually nothing: on a parallel deployment the peers have not opened `:9443` yet. Past the first few minutes, check that the peer addresses are right and reachable |
+| `ca-discovery-root-rejected` | A root was served and refused by the root trust checks | The root was not created inside an approved confidential VM, or this node's network type does not match it |
+| `ca-discovery-root-mismatch` | The root is genuine but carries another Swarm's `networkID`, or none at all | The peer list points at a different deployment, or this node's `networkID` differs from its peers' |
+| `ca-discovery-root-conflict` | Two peers served roots with different fingerprints | The Swarm has forked and cannot be merged. Decide which arm to keep and redeploy the other nodes against it |
+
+The record carries a `ca_discovery` object beside them with each distinct root
+and the addresses that served it:
+
+```json
+"ca_discovery": {
+  "class": "ca-discovery-root-conflict",
+  "roots": [
+    {"fingerprint": "1a2b3c4d5e6f7a8b", "servers": ["10.0.0.5:9443"]},
+    {"fingerprint": "9f8e7d6c5b4a3210", "servers": ["10.0.0.6:9443"]}
+  ]
+}
+```
+
+It is `null` on every other outcome, including every pinned-bundle one.
+`fingerprint` is the first 16 hex characters of the root's SHA-256 — short
+because the redactor below suppresses a 40-character hex run and a 20-pair
+colon-delimited one whole, and a fingerprint that was suppressed would be
+useless in the one place an operator reads it.
+
+**None of the four is terminal.** Each can clear without this node being
+touched: a peer that had not opened `:9443` yet answers on the next attempt, a
+redeployment onto the same addresses stops serving its old root, and a fork is
+retried in case the disagreement was transient. The asymmetry above decides it
+— a wrong `terminal: true` here would tell an operator to replace a node that
+was about to join.
+
 ### `reason` is composed, never captured
 
 Every `reason` and `reason_class` is built from a publisher-authored template
@@ -280,6 +413,19 @@ is a backstop on an input that is already safe — the trust boundary is here, a
 the writer. `src/rootfs/tests/test_pki_authority_sync.sh` enforces both halves:
 no `write_state` call site may interpolate a command substitution, and every
 record the suite produces must carry a `reason` matching one of the templates.
+
+The CA discovery reasons keep the rule even though the client is the only layer
+that knows which of the four happened. It names the class on one line of its
+output, and the publisher *selects* from that line rather than copying it: the
+class has to equal one of four literals written in the publisher, each
+fingerprint has to match a 16-lower-case-hex shape, and each reported address
+has to be a string the publisher already parsed out of the rendered
+sync-client configuration. Every byte of the `ca_discovery` object is therefore
+either a publisher literal, a validated shape, or an address this node
+configured itself — and the peer and root counts in the `reason` are numbers the
+publisher computed, not numbers the client reported.
+`src/rootfs/tests/test_pki_authority_sync_ca_discovery.sh` asserts it against
+forged classes, forged fingerprints and unconfigured addresses.
 
 `authority_servers` and `attempt_log` stay in the file deliberately — the
 private PKI topology and a runtime-local path, both useful on the console and
