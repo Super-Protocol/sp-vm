@@ -284,6 +284,24 @@ jobs:
           echo "--- docker info (server version)"
           docker info --format '{{.ServerVersion}}'
 
+      # A GitHub-hosted runner keeps ~29G free on / and ~74G on /mnt, and a
+      # cold rootfs build needs more than the former. The cold/warm pair is
+      # machine-independent - both builds happen in this one job - so it can
+      # run here when sp-tech is occupied, which is the only reason this step
+      # exists.
+      - name: Give docker the big disk (hosted runners only)
+        if: ${{ inputs.drill-mode != 'none' && inputs.drill-mode != 'diagnostics' && inputs.runs-on == 'ubuntu-latest' }}
+        run: |
+          set -eu
+          df -h / /mnt
+          sudo systemctl stop docker docker.socket
+          sudo mv /var/lib/docker /mnt/docker
+          sudo mkdir -p /var/lib/docker
+          sudo mount --bind /mnt/docker /var/lib/docker
+          sudo systemctl start docker
+          docker info --format 'docker root: {{.DockerRootDir}}'
+          df -h / /mnt /var/lib/docker
+
       - name: Create the persistent builder
         if: ${{ inputs.drill-mode != 'none' && inputs.drill-mode != 'diagnostics' }}
         run: |
@@ -335,6 +353,7 @@ jobs:
             --progress plain \
             src 2>&1 | tee cold.log
           echo "cold build wall clock: ${SECONDS}s"
+          df -h /var/lib/docker . | tail -2
           cd out-cold && sha256sum --check rootfs.tar.sha256 && cat rootfs.tar.sha256
 
       - name: Drill 2 - warm build with the archive hosts blackholed
