@@ -39,20 +39,29 @@ OUTPUT_DIR="${OUTPUT_DIR:-/images}"
 # shellcheck source=baked_artifacts.sh
 source "$BUILDROOT/files/scripts/baked_artifacts.sh"
 
+# Named after the secret the credential came through, not after what that
+# secret is assumed to hold: CI has pointed ghcr_token at the job's own
+# GITHUB_TOKEN and at a classic PAT at different times, and a message that
+# guesses which is a message that will one day be wrong.
 if [ -s "$GHCR_TOKEN_FILE" ]; then
     registry_token_file="$GHCR_TOKEN_FILE"
-    registry_token_source="the build job's own GITHUB_TOKEN"
+    registry_token_source="the dedicated registry credential (ghcr_token)"
 elif [ -s "$TOKEN_FILE" ]; then
     registry_token_file="$TOKEN_FILE"
-    registry_token_source="the release-asset build token"
+    registry_token_source="the release-asset credential (github_token)"
 else
     echo "no registry token: pass --secret id=ghcr_token (preferred) or --secret id=github_token" >&2
     exit 1
 fi
 
 mkdir -p "$OUTPUT_DIR"
+# `skopeo login` reads the authfile before it writes to it, and mktemp leaves a
+# zero-byte file behind - which is not valid JSON, so login dies with
+# "unexpected end of JSON input" before it ever reaches the registry. An empty
+# object is the smallest thing it will accept.
 authfile="$(mktemp)"
 trap 'rm -f "$authfile"' EXIT
+printf '{}' > "$authfile"
 
 # ghcr accepts any username with the token as the password, and it validates
 # only the token - not what the token may read. So a login that succeeds says

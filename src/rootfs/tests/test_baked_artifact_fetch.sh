@@ -57,6 +57,17 @@ make_skopeo_stub() {
 #!/usr/bin/env bash
 case "\$1" in
     login)
+        # Real skopeo READS the authfile before writing it, so a zero-byte one
+        # kills login with "unexpected end of JSON input" - which is how run
+        # 47359827283 failed. The stub holds the script to the same contract.
+        for a in "\$@"; do
+            [ "\${prev:-}" = "--authfile" ] && authfile="\$a"
+            prev="\$a"
+        done
+        if [ -n "\${authfile:-}" ] && [ -e "\$authfile" ] && [ ! -s "\$authfile" ]; then
+            echo "stub skopeo: get credentials: unmarshaling JSON at \"\$authfile\": unexpected end of JSON input" >&2
+            exit 1
+        fi
         cat > "\$SKOPEO_LOGIN_PASSWORD_FILE"
         exit ${login_rc}
         ;;
@@ -141,8 +152,15 @@ printf 'job-token-value' > "$case_dir/ghcr"
 printf 'release-pat-value' > "$case_dir/pat"
 out="$(run_images_fetch "$case_dir" \
     TOKEN_FILE="$case_dir/pat" GHCR_TOKEN_FILE="$case_dir/ghcr")"
-assert_in "$out" "the build job's own GITHUB_TOKEN" \
-    "ghcr credential: the job token was not the one used"
+assert_in "$out" "the dedicated registry credential (ghcr_token)" \
+    "ghcr credential: the dedicated registry credential was not the one used"
+# The login line must name the secret, not guess what it holds: CI has pointed
+# ghcr_token at GITHUB_TOKEN and at a classic PAT at different times, and the
+# script cannot tell which. (The failure guidance further down may still
+# mention GITHUB_TOKEN - there it is explaining why that route cannot work.)
+login_line="$(grep 'logging in to ghcr.io' <<<"$out" || true)"
+assert_not_in "$login_line" "GITHUB_TOKEN" \
+    "ghcr credential: the login line asserts what the secret holds, which it cannot know"
 assert_in "$(cat "$case_dir/login-password" 2>/dev/null || true)" "job-token-value" \
     "ghcr credential: skopeo was handed the wrong token"
 assert_not_in "$(cat "$case_dir/login-password" 2>/dev/null || true)" "release-pat-value" \
@@ -155,7 +173,7 @@ mkdir -p "$case_dir"
 printf 'release-pat-value' > "$case_dir/pat"
 out="$(run_images_fetch "$case_dir" \
     TOKEN_FILE="$case_dir/pat" GHCR_TOKEN_FILE="$case_dir/absent")"
-assert_in "$out" "the release-asset build token" \
+assert_in "$out" "the release-asset credential (github_token)" \
     "ghcr fallback: the fallback credential was not announced"
 assert_in "$(cat "$case_dir/login-password" 2>/dev/null || true)" "release-pat-value" \
     "ghcr fallback: skopeo was not handed the release-asset token"
