@@ -645,6 +645,13 @@ blob store is content-addressed, so a layer two images share is stored once.
 The five weigh 2619.5 MiB separately and **958.4 MiB as one layout (38 unique
 blobs)**, measured from the registry manifests of `077ba74c`.
 
+**Confirmed on a real build.** sp-vm run `47363090240` copied all five into the
+layout and re-verified every pin offline, then reported
+`shared layout verified: 959M for 5 image(s)` — the registry-manifest
+arithmetic above and the bytes on disk agree. The copy timings show the sharing
+too: `swarm-node` took 10.6s, and `swarm-cloud-backend`, which resolves to the
+same manifest digest, took 0.6s.
+
 A repeated digest in the pin table is therefore expected rather than a mistake:
 the record is per *package name*, because the name is what a node composes its
 image reference from, and the second ref costs one index entry. `podman` reads
