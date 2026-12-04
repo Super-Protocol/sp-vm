@@ -33,19 +33,21 @@ test -s "$target/etc/host-agent.yaml"
 layout="$target/images/${BAKED_IMAGE_LAYOUT}"
 test -s "$layout/index.json" \
     || { log_err "the shared image layout is missing from $layout"; exit 1; }
+# The ref has to be in the layout's index, or the node would pull a name that
+# resolves to nothing.
+#
+# Checked with grep rather than a JSON parser because this runs in the image
+# BUILDER, which has neither python3 nor jq - the guest gets python3 much later,
+# and assuming it here cost a build (run 47439296186). Whitespace is stripped
+# first so the match holds whether the index is compact or pretty-printed, and
+# the closing quote is part of the pattern so one ref name cannot match another
+# it is a prefix of.
+index_refs="$(tr -d ' \t\n' < "$layout/index.json")"
 while read -r name _digest; do
     [ -n "${name:-}" ] || continue
-    # The ref has to be in the layout's index, or the node would pull a name
-    # that resolves to nothing.
-    python3 - "$layout/index.json" "$name" <<'PYEOF' || { log_err "the pin table lists ${name} but the shared layout has no such ref"; exit 1; }
-import json, sys
-index, want = sys.argv[1], sys.argv[2]
-refs = {
-    m.get("annotations", {}).get("org.opencontainers.image.ref.name")
-    for m in json.load(open(index)).get("manifests", [])
-}
-raise SystemExit(0 if want in refs else 1)
-PYEOF
+    printf '%s' "$index_refs" \
+        | grep -qF "\"org.opencontainers.image.ref.name\":\"${name}\"" \
+        || { log_err "the pin table lists ${name} but ${layout}/index.json has no ref by that name"; exit 1; }
 done <<< "$BAKED_IMAGES"
 chmod 0755 "$target/bin/swarm-db-linux-amd64" "$target/bin/swarm-host-agent"
 
