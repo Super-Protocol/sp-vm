@@ -1,0 +1,28 @@
+# BuildKit configuration for the persistent sp-vm-builder (SUP-1007).
+#
+# Every sp-vm build used to be a cold build: docker/setup-buildx-action
+# provisioned a fresh builder-<uuid> per run and deleted it afterwards, so the
+# 30-minute rootfs layer re-downloaded the whole pinned Ubuntu snapshot every
+# time - the reason an outage of snapshot.ubuntu.com could stop releases.
+# Builds now run on one named builder that survives the job, and this file is
+# what keeps its cache from either being evicted or filling the runner.
+#
+# Sized from sp-tech, the one runner behind both labels (2026-12-04):
+# 878G filesystem, 263G free, docker images 465M, no build cache at all.
+#
+#   reservedSpace  cache the GC will not prune. A cold build of one build type
+#                  is tens of GB and debug and release cache separately, so
+#                  this has to hold both.
+#   maxUsedSpace   hard ceiling, leaving the runner over 100G of headroom.
+#   minFreeSpace   the shared-disk safety valve: prune early rather than fill
+#                  the filesystem other jobs on this runner also use.
+#
+# These apply when the builder is CREATED. To change them:
+#   docker buildx rm sp-vm-builder   # then the next build recreates it cold
+[worker.oci]
+  gc = true
+  [[worker.oci.gcpolicy]]
+    all = true
+    reservedSpace = "80GB"
+    maxUsedSpace = "150GB"
+    minFreeSpace = "60GB"
