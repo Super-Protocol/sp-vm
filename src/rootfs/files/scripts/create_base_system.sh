@@ -7,6 +7,7 @@ set -euo pipefail;
 # VERSION_CODENAME
 # OUTPUTDIR
 # UBUNTU_SNAPSHOT_ID
+# UBUNTU_SNAPSHOT_PROBE_PATH
 # SOURCE_DATE_EPOCH
 
 # private
@@ -14,6 +15,16 @@ BUILDROOT="/buildroot";
 TARGET_ARCH="amd64";
 
 BASE_PACKAGES="init,openssh-server,netplan.io,curl,htop,open-iscsi,cryptsetup,ca-certificates,gnupg2,kmod,gcc-13,build-essential,chrony,iptables,dbus,cryptsetup-bin,e2fsprogs,gettext,wireguard"
+
+# Build-time only. The shipped /etc/apt/apt.conf.d/50snapshot keeps its own
+# Acquire::Retries - it is part of the image and changing it would move
+# rootfs_hash.txt - so the shortened budget is passed on the command line.
+# Rationale and measurements: SUP-1007.
+SNAPSHOT_APT_OPTIONS=(
+    -o "Acquire::Retries=3"
+    -o "Acquire::http::Timeout=20"
+    -o "Acquire::https::Timeout=20"
+);
 
 # init loggggging;
 source "$BUILDROOT/files/scripts/log.sh";
@@ -65,15 +76,16 @@ EOF
     chmod 0755 "${OUTPUTDIR}/usr/sbin/policy-rc.d";
 
     local attempt;
-    for attempt in 1 2 3 4 5 6; do
+    for attempt in 1 2 3; do
         if chroot "$OUTPUTDIR" /usr/bin/env \
             DEBIAN_FRONTEND=noninteractive \
             LC_ALL=C \
             TZ=UTC \
-            apt-get update -o APT::Update::Error-Mode=any; then
+            apt-get update "${SNAPSHOT_APT_OPTIONS[@]}" \
+            -o APT::Update::Error-Mode=any; then
             break;
         fi
-        if [[ "$attempt" -eq 6 ]]; then
+        if [[ "$attempt" -eq 3 ]]; then
             log_fail "apt-get update failed after ${attempt} attempts";
             return 1;
         fi
@@ -84,7 +96,8 @@ EOF
         DEBIAN_FRONTEND=noninteractive \
         LC_ALL=C \
         TZ=UTC \
-        apt-get dist-upgrade -y -o APT::Install-Recommends=false;
+        apt-get dist-upgrade "${SNAPSHOT_APT_OPTIONS[@]}" \
+        -y -o APT::Install-Recommends=false;
     chroot "$OUTPUTDIR" apt-get clean;
 
     rm -f "${OUTPUTDIR}/usr/sbin/policy-rc.d";
@@ -146,6 +159,7 @@ EOF
 # what it contains is not.
 function create_base_system() {
     log_info "creating base system";
+    "$BUILDROOT/files/scripts/snapshot_preflight.sh" || return 1;
     local snapshot_mirror="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/";
     local attempt;
     for attempt in 1 2 3 4; do
