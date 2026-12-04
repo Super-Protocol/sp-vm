@@ -146,18 +146,26 @@ ADD rootfs/files/scripts/validate_private_releases.sh /buildroot/files/scripts/
 COPY --from=swarm_private_releases / /releases/
 RUN bash /buildroot/files/scripts/validate_private_releases.sh
 
-FROM rootfs_base AS swarm_image_download
+# Both the copy and the re-verification need skopeo and nothing else, so it is
+# installed once here rather than in each. Two installs doubled the exposure to
+# a degraded archive, and that is what failed run 47353917930 - the release
+# assets were already fetched and verified by then.
+FROM rootfs_base AS skopeo_base
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends skopeo \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+FROM skopeo_base AS swarm_image_download
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
 ADD rootfs/files/scripts/fetch_baked_images.sh /buildroot/files/scripts/
-# ghcr_token is optional: when the five packages grant Actions access to this
-# repository, CI passes the job's own GITHUB_TOKEN here and no PAT needs
-# read:packages at all. Absent, the script falls back to github_token, which
-# then has to be a classic PAT.
+# ghcr_token is optional so a local build can pass one credential. CI passes a
+# separate one, which today holds the same classic PAT: the five packages
+# inherit swarm-cloud's access, so no per-repository grant is on offer and the
+# job's own GITHUB_TOKEN cannot read them (SUP-983, CTO 2026-12-03). Absent,
+# the script falls back to github_token.
 RUN --mount=type=secret,id=github_token,required=true \
     --mount=type=secret,id=ghcr_token,required=false \
     bash /buildroot/files/scripts/fetch_baked_images.sh
@@ -165,12 +173,8 @@ RUN --mount=type=secret,id=github_token,required=true \
 FROM scratch AS swarm_baked_images
 COPY --from=swarm_image_download /images/ /
 
-FROM rootfs_base AS swarm_baked_images_validated
+FROM skopeo_base AS swarm_baked_images_validated
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends skopeo \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
 ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
 ADD rootfs/files/scripts/validate_baked_images.sh /buildroot/files/scripts/
 COPY --from=swarm_baked_images / /images/
