@@ -47,12 +47,27 @@ jobs:
               if (error.status !== 404) throw error;
             }
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      # The same persistent builder as build-sp-vm.yml, so the runner holds
+      # one cache and the pinned apt layers are shared (SUP-1007).
+      - name: Set up the persistent builder
+        run: |
+          set -eu
+          if docker buildx inspect sp-vm-builder >/dev/null 2>&1; then
+            echo "Reusing sp-vm-builder; its cache carries over from earlier builds"
+          else
+            echo "Creating sp-vm-builder (first build on this runner is cold)"
+            docker buildx create \
+              --name sp-vm-builder \
+              --driver docker-container \
+              --buildkitd-flags '--allow-insecure-entitlement security.insecure' \
+              --config .github/buildkitd.toml \
+              --bootstrap
+          fi
 
       - name: Build low-level components
         run: |
           docker buildx build \
+            --builder sp-vm-builder \
             --file src/Dockerfile.low-level \
             --target low_level_export \
             --output type=local,dest=./out \

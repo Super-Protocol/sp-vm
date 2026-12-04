@@ -7,6 +7,7 @@ set -euo pipefail;
 # VERSION_CODENAME
 # OUTPUTDIR
 # UBUNTU_SNAPSHOT_ID
+# UBUNTU_SNAPSHOT_PROBE_PATH
 # SOURCE_DATE_EPOCH
 
 # private
@@ -14,6 +15,16 @@ BUILDROOT="/buildroot";
 TARGET_ARCH="amd64";
 
 BASE_PACKAGES="init,openssh-server,netplan.io,curl,htop,open-iscsi,cryptsetup,ca-certificates,gnupg2,kmod,gcc-13,build-essential,chrony,iptables,dbus,cryptsetup-bin,e2fsprogs,gettext,wireguard"
+
+# Build-time only. The shipped /etc/apt/apt.conf.d/50snapshot keeps its own
+# Acquire::Retries - it is part of the image and changing it would move
+# rootfs_hash.txt - so the shortened budget is passed on the command line.
+# Rationale and measurements: SUP-1007.
+SNAPSHOT_APT_OPTIONS=(
+    -o "Acquire::Retries=3"
+    -o "Acquire::http::Timeout=20"
+    -o "Acquire::https::Timeout=20"
+);
 
 # init loggggging;
 source "$BUILDROOT/files/scripts/log.sh";
@@ -65,15 +76,16 @@ EOF
     chmod 0755 "${OUTPUTDIR}/usr/sbin/policy-rc.d";
 
     local attempt;
-    for attempt in 1 2 3 4 5 6; do
+    for attempt in 1 2 3; do
         if chroot "$OUTPUTDIR" /usr/bin/env \
             DEBIAN_FRONTEND=noninteractive \
             LC_ALL=C \
             TZ=UTC \
-            apt-get update -o APT::Update::Error-Mode=any; then
+            apt-get update "${SNAPSHOT_APT_OPTIONS[@]}" \
+            -o APT::Update::Error-Mode=any; then
             break;
         fi
-        if [[ "$attempt" -eq 6 ]]; then
+        if [[ "$attempt" -eq 3 ]]; then
             log_fail "apt-get update failed after ${attempt} attempts";
             return 1;
         fi
@@ -84,7 +96,8 @@ EOF
         DEBIAN_FRONTEND=noninteractive \
         LC_ALL=C \
         TZ=UTC \
-        apt-get dist-upgrade -y -o APT::Install-Recommends=false;
+        apt-get dist-upgrade "${SNAPSHOT_APT_OPTIONS[@]}" \
+        -y -o APT::Install-Recommends=false;
     chroot "$OUTPUTDIR" apt-get clean;
 
     rm -f "${OUTPUTDIR}/usr/sbin/policy-rc.d";
@@ -134,12 +147,21 @@ EOF
         "${OUTPUTDIR}/etc/resolv.conf";
 }
 
+# The pinned snapshot is the only mirror this rootfs may be built from. There
+# used to be a fallback to live archive.ubuntu.com here: it made an outage of
+# snapshot.ubuntu.com survivable, but it produced a rootfs that silently did
+# not match its own pin. debootstrap installs whatever archive.ubuntu.com
+# serves today, and the apply_snapshot_updates() dist-upgrade that follows
+# cannot downgrade it back to the snapshot, so the build SUCCEEDED with
+# packages newer than UBUNTU_SNAPSHOT_ID in the image. With a persistent
+# BuildKit cache (SUP-1007) one such build would also poison the layer every
+# later build reuses. A failed build is recoverable; an image that lies about
+# what it contains is not.
 function create_base_system() {
     log_info "creating base system";
+    "$BUILDROOT/files/scripts/snapshot_preflight.sh" || return 1;
     local snapshot_mirror="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/";
-    local archive_mirror="http://archive.ubuntu.com/ubuntu/";
     local attempt;
-    local bootstrapped=0;
     for attempt in 1 2 3 4; do
         if debootstrap \
             "--arch=$TARGET_ARCH" \
@@ -149,8 +171,10 @@ function create_base_system() {
             "$VERSION_CODENAME" \
             "$OUTPUTDIR" \
             "$snapshot_mirror"; then
-            bootstrapped=1;
-            break;
+            configure_snapshot_sources;
+            apply_snapshot_updates;
+            sanitize_generated_state;
+            return 0;
         fi
         if [[ -f "${OUTPUTDIR}/debootstrap/debootstrap.log" ]]; then
             tail -n 100 "${OUTPUTDIR}/debootstrap/debootstrap.log" >&2;
@@ -162,29 +186,9 @@ function create_base_system() {
             sleep 15;
         fi
     done
-    if [[ "$bootstrapped" -ne 1 ]]; then
-        log_info "snapshot mirror failed, retrying debootstrap from archive.ubuntu.com";
-        rm -rf "$OUTPUTDIR";
-        mkdir -p "$OUTPUTDIR";
-        if ! debootstrap \
-            "--arch=$TARGET_ARCH" \
-            --variant=minbase \
-            "--include=$BASE_PACKAGES" \
-            --components=main,universe \
-            "$VERSION_CODENAME" \
-            "$OUTPUTDIR" \
-            "$archive_mirror"; then
-            if [[ -f "${OUTPUTDIR}/debootstrap/debootstrap.log" ]]; then
-                tail -n 100 "${OUTPUTDIR}/debootstrap/debootstrap.log" >&2;
-            fi
-            log_fail "failed to create base system";
-            return 1;
-        fi
-    fi
 
-    configure_snapshot_sources;
-    apply_snapshot_updates;
-    sanitize_generated_state;
+    log_fail "debootstrap from the pinned snapshot ${UBUNTU_SNAPSHOT_ID} failed after 4 attempts";
+    return 1;
 }
 
 validate_reproducibility_inputs;
