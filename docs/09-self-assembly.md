@@ -910,10 +910,17 @@ change, and the one-click flow does not work without it.
 
 ### Three sizes worth knowing before this ships
 
-- **The rootfs grows by ~0.94 GiB** — the shared layout, whose blobs are the
-  registry's compressed ones. The raw `.img` goes from ~4.11 GiB to ~5.1 GiB,
-  and the published `.img.zst` grows by about the same, since the added content
-  is already compressed. Before SUP-987 this was ~2.42 GiB; an archive per
+- **The image grows by 1.18 GiB, measured.** `build-517-release` produced a raw
+  `.img` of **5,683,281,920 bytes (5.29 GiB)** against the 4,414,504,960 bytes
+  (4.11 GiB) it was before — recorded as `uncompressed_size` in that release's
+  `vm.json`. The build reported `959M` for the shared layout and `72M` for the
+  two binaries, so 1031 MiB is artifacts and the remaining **179 MiB** is ext4
+  metadata, the larger dm-verity hash tree and MiB alignment.
+
+  The earlier prediction here of "~0.94 GiB, raw `.img` ~5.1 GiB" was low: it
+  counted the layout alone and forgot both the binaries and the filesystem
+  overhead they sit in. The layout figure itself was right to the megabyte.
+  Before SUP-987 the layout alone would have been ~2.42 GiB, and an archive per
   image would still be, because five archives cannot share a blob.
 - **Runtime storage does not change.** The initramfs reformats the state disk
   with a fresh LUKS key on every boot (`src/initramfs/files/init.sh:245-258`),
