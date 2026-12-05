@@ -162,3 +162,6 @@ __pycache__/
 # (SUP-376 §5) and are shared byte-for-byte with another repository, so a rule
 # above silently swallowing one is how the mechanism quietly stops working.
 !src/rootfs/tests/fixtures/**
+
+# SUP-983: staged copies of the private runtime artifacts baked into the image
+.baked-cache/

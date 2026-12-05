@@ -742,10 +742,227 @@ superseded.
    box. Document that; do not ship our OAuth client secret to customers under
    any circumstances.
 
-The customer's `swarm/config.yaml` then reduces to: `tags.*`,
+The customer's `swarm/config.yaml` then reduces to: `tags.services`,
 `pki_authority.networkID` + `caDiscovery`, `swarm_db.{node_name,peers,seed,
 bootstrap_before}`, `base_domain`, `swarm_domain`, `pki_domain`. Not one Super
-Protocol secret, and nothing the customer has to obtain from us.
+Protocol secret, and nothing the customer has to obtain from us. (`tags.*` was
+written here as if the whole block stayed required; only `tags.services` is,
+and it names a public GitHub Pages path, not a credentialled download.)
+
+### Correction, from building it (SUP-983): the inventory above is wrong twice
+
+Implementing the decision turned up two errors in the table of what is
+private. The list is **eight** artifacts, not six, and `pki-authority` is not
+one of them.
+
+**`pki-authority` is public, and the package named above does not exist.** The
+plugin pulls `ghcr.io/super-protocol/tee-pki-authority-service`
+(`swarm-cloud/services/pki-authority/helpers.py:57-58`), whose anonymous
+manifest read answers `200`. `ghcr.io/super-protocol/swarm-cloud/pki-authority`
+answers `404` — there is no such package. So nothing needs baking for the PKI
+authority; what it needed was the *built-in default version* that
+`tags.pki_authority` has always advertised and never had
+(`get_image_tag_from_env` raises when `PKI_AUTHORITY_TAG` is empty,
+`helpers.py:347-352`).
+
+**Three more private images are mandatory and were missed.** Every node runs
+every script in `/etc/swarm-service-launchers` on every boot
+(`swarm-services.sh:37-45`), and three of those scripts provision components
+whose images are in private `ghcr.io/super-protocol/swarm-cloud` packages
+(anonymous read `403` for all three):
+
+| Image | Set up by | Pull failure | Compressed amd64 |
+|---|---|---|---|
+| `swarm-cloud-backend` | `64.setup-swarm-cloud-api.sh` | fatal (`swarm-cloud-api/main.py:227-228`) | 830.2 MiB |
+| `swarm-cloud-ui` | `66.setup-swarm-cloud-ui.sh` | fatal (`swarm-cloud-ui/main.py:139-141`) | 116.1 MiB |
+| `auth-service` | `71.setup-auth-service.sh` | fatal (`auth-service/main.py:120`) | 827.8 MiB |
+
+Without them a credential-free cluster forms and then has no API, no UI and no
+login — which is not the product the one-click template sells. They are baked.
+
+**So the baked set is five images plus two binaries plus the SDK**, all of one
+swarm-cloud revision (`077ba74c`):
+
+| Artifact | Pin | Own compressed size |
+|---|---|---|
+| `swarm-db` binary | release `v1.1.4` | 63.0 MiB |
+| `swarm-host-agent` + `host-agent.yaml` | release `release-pin-7bb0838c` | 8.5 MiB |
+| `provision-plugin-sdk` | release `sdk-pin-7bb0838c`, installed into the rootfs at build | 0.1 MiB |
+| `swarm-node` image | amd64 manifest digest | 830.5 MiB |
+| `swarm-cloud-backend` image | **the same digest as `swarm-node`** | — (one image, two package names) |
+| `auth-service` image | amd64 manifest digest | 830.5 MiB |
+| `swarm-cloud-ui` image | amd64 manifest digest | 116.3 MiB |
+| `swarm-gatekeeper` image | amd64 manifest digest | 11.5 MiB |
+
+The right-hand column is each image's own weight and does **not** add up to
+what the rootfs pays. SUP-987 rebuilt the three backend images from one layer
+set, so they are 17 identical layers behind three manifests and two of them are
+the same manifest; the five images go into **one shared `oci:` layout**, whose
+blob store is content-addressed, so a layer two images share is stored once.
+The five weigh 2619.5 MiB separately and **958.4 MiB as one layout (38 unique
+blobs)**, measured from the registry manifests of `077ba74c`.
+
+**Confirmed on a real build.** sp-vm run `47363090240` copied all five into the
+layout and re-verified every pin offline, then reported
+`shared layout verified: 959M for 5 image(s)` — the registry-manifest
+arithmetic above and the bytes on disk agree. The copy timings show the sharing
+too: `swarm-node` took 10.6s, and `swarm-cloud-backend`, which resolves to the
+same manifest digest, took 0.6s.
+
+A repeated digest in the pin table is therefore expected rather than a mistake:
+the record is per *package name*, because the name is what a node composes its
+image reference from, and the second ref costs one index entry. `podman` reads
+a layout ref directly — verified on podman 4.9.3, the version this image ships
+— and both refs resolve to one image id, so the alias is free at runtime too.
+
+### The one version the config still has to carry: `tags.services`
+
+The provision plugins are the one artifact that is **not** built into the image
+and does not need to be: the bundles come from
+`super-protocol.github.io/swarm-cloud-services`, a public GitHub Pages site, so
+fetching them needs egress but never a credential. Leave `tags.services` empty
+and the node installs no plugins and provisions nothing, so the one-click
+config must set it — and must pin it, for the same reason the images are pinned:
+`develop` is republished in place, so a config that names it would make the
+version a node runs depend on the day it booted.
+
+**The pinned version is `v0.0.86`** (`swarm-cloud` tag `services-v0.0.86`, cut
+from `b3d24f83`). It is the first immutable services release that carries the
+plugin fix in *Baking is necessary but not sufficient* below; anything earlier
+fails on a credential-free node no matter what the image contains.
+
+So the whole credential-free provider config is:
+
+```yaml
+# /sp/swarm/config.yaml on a one-click node. No github.token, no tags.* other
+# than services, no powerdns_*, and no openresty.yaml beside it.
+tags:
+  services: "v0.0.86"
+
+pki_authority:
+  networkID: "<the cluster's network id>"
+  caDiscovery: peers            # SUP-981
+
+swarm_db:
+  node_name: ""                 # defaults to the hostname
+  peers: ["10.0.0.4", "10.0.0.5", "10.0.0.6"]
+  seed: true                    # on exactly one node — SUP-982
+  bootstrap_before: "<RFC3339>"
+
+base_domain: "example.com"
+swarm_domain: "swarm.example.com"
+pki_domain: "ca.swarm.example.com"
+```
+
+Every other component version comes from `/usr/local/lib/swarm-baked/versions.env`
+in the image, which the measurement covers. Bumping one is therefore an image
+rebuild and a re-signing, not a config edit — that is the cost of the decision,
+and it is the same cost the kernel and OVMF already carry.
+
+### What the build needs
+
+The node holds no credential; the build does. It needs **one** token, passed as
+**two** BuildKit secrets so the halves can diverge later:
+
+| Secret | Reaches | Needs |
+|---|---|---|
+| `github_token` | the three release assets | read on **both** `Super-Protocol/swarm-db` and `Super-Protocol/swarm-cloud` |
+| `ghcr_token` | the five private `ghcr.io/super-protocol/swarm-cloud` packages | `read:packages` |
+
+Both are filled from one service-account **classic** PAT in the
+`SWARM_CLOUD_ARTIFACTS_RO` repository secret. Classic, because a fine-grained
+PAT cannot read ghcr at all; a service account rather than a person, because a
+personal token is revocable out from under the build and is far wider than
+read-only.
+
+The build's own `GITHUB_TOKEN` would be cheaper for the registry half — it is
+short-lived, with nothing to mint or rotate — and that was the plan until it
+turned out not to be available. A ghcr package can grant **Actions access** to
+a repository, but only once it stops inheriting access from the repository that
+pushed it; these five were pushed by `swarm-cloud`'s workflows, so GitHub shows
+"Inherited access" and offers no per-repository grant, and turning inheritance
+off *overwrites* the access `swarm-cloud`'s own builds and every user and team
+get today. On live images that is not a trade worth making, so `ghcr_token`
+takes the PAT and `SWARM_CLOUD_GHCR_RO` remains the seam for the day a package
+does grant it (CTO, 2026-12-03).
+
+Neither secret reaches a layer or a build arg: both files are written outside
+the `src` build context and mounted with `--mount=type=secret`.
+
+A credential that is scoped per repository and per permission fails one grant
+at a time, so both fetch scripts attempt every record before giving up and name
+the repository or package and the HTTP status for each failure. The first
+release build of this branch spent two runs to say `exit code: 22` about one of
+three assets; the third run reported the whole picture in 66 seconds. GitHub
+answers a repository a token cannot see with **404**, not 403, so "no read
+grant" and "wrong tag" are the same status and the message says to check both.
+
+### Baking is necessary but not sufficient
+
+Four of the plugins that consume these images call `podman pull` and treat its
+failure as fatal (`pki-authority`, `swarm-cloud-api`, `swarm-cloud-ui`,
+`auth-service`); only the two gatekeeper plugins already tolerate it
+(`swarm-gatekeeper-s3/main.py:371-372`). On a node with no credential that
+pull fails whether or not the image is already in the local store, so the
+plugin errors with the image sitting right there. The fix is one `try` per
+plugin in **swarm-cloud**, plus a services republish — it is not an sp-vm
+change, and the one-click flow does not work without it.
+
+### Three sizes worth knowing before this ships
+
+- **The image grows by 1.18 GiB, measured.** `build-517-release` produced a raw
+  `.img` of **5,683,281,920 bytes (5.29 GiB)** against the 4,414,504,960 bytes
+  (4.11 GiB) it was before — recorded as `uncompressed_size` in that release's
+  `vm.json`. The build reported `959M` for the shared layout and `72M` for the
+  two binaries, so 1031 MiB is artifacts and the remaining **179 MiB** is ext4
+  metadata, the larger dm-verity hash tree and MiB alignment.
+
+  The earlier prediction here of "~0.94 GiB, raw `.img` ~5.1 GiB" was low: it
+  counted the layout alone and forgot both the binaries and the filesystem
+  overhead they sit in. The layout figure itself was right to the megabyte.
+  Before SUP-987 the layout alone would have been ~2.42 GiB, and an archive per
+  image would still be, because five archives cannot share a blob.
+- **Runtime storage does not change.** The initramfs reformats the state disk
+  with a fresh LUKS key on every boot (`src/initramfs/files/init.sh:245-258`),
+  so `/var/lib/containers` starts empty and these images were being pulled from
+  the registry on every boot anyway. The archives replace that download; they
+  do not add to what the store holds.
+- **Boot gains an import step** instead of a pull: `swarm-images-load.service`,
+  one bounded attempt of up to 840s, which is why it is its own unit rather
+  than more work inside `swarm-init`'s budget (SUP-375).
+
+  **Measured by QA on `build-517-release`, on real Azure confidential VMs:**
+  **149s** on TDX (`Standard_DC8es_v6`) and **184s** on SEV-SNP
+  (`Standard_DC8as_v5`), both with a 300 GB Premium SSD state disk — 18% and
+  22% of the cap. On an operator config it is **0s**, because `swarm-init`
+  queues nothing when every `tags.*` is pinned.
+
+  The caveat belongs to SUP-984, not here: those numbers are a **P20** disk,
+  which is what `azure-test` and `azure-prod` run. A one-click template that
+  provisions 100 GB gets **P10** — a quarter of the IOPS and two thirds of the
+  throughput — so the import there will be materially slower than 149s. The
+  state disk size is therefore a template parameter to pin deliberately, not
+  one to let the 840s cap discover.
+
+That saving is **not** automatic, and it was the point of SUP-987
+(`swarm-cloud#322`, merged as `077ba74c`): three of the five images used to be
+nearly identical in size while sharing almost no layers, which was a build-cache
+artefact rather than a fact about the code. Sharing the base and dependency
+layers took the union from 2478.9 MiB to 958.4 MiB. Two things had to change
+here for it to reach the rootfs at all — one shared layout instead of an archive
+per image, and a pin table that tolerates one digest under two names.
+
+### What a one-click cluster cannot do
+
+- **Connect to the Marketplace.** The OAuth fragment is ours and is never
+  shipped, so `auth-service` comes up with no OIDC provider and the cluster is
+  not Marketplace-connectable. This is a documented limitation of release one,
+  not a bug.
+- **Write its own DNS delegation.** The customer publishes the `NS` + glue
+  records themselves (D5).
+- **Run a version we did not build into its release**, unless the operator
+  fills in `tags.*` and `github.token` — which is exactly the old behaviour,
+  untouched.
 
 ---
 
@@ -806,6 +1023,24 @@ before it reads a single legacy field (D1), and the legacy body is not edited.
 | GCP | `scripts/gcp/run_custom_conf_vm.sh`, operator-written config in the same two shapes | byte-for-byte as today | same |
 | Bare metal / on-premise | `provider_config` disk mounted by the initramfs (`provider-config.sh:6-8`) | byte-for-byte as today | same; the delivery path is not touched |
 | Azure one-click (new) | `caDiscovery: peers` + `peers` + `seed` + `bootstrap_before` | new branch | — |
+
+### What makes a `-release` build testable from outside
+
+Worth writing down because the first SUP-983 QA brief got it wrong: a
+`-release` guest has **no ssh and no readable journal**
+(`usr/local/bin/sp-boot-attempt.sh` says so in its own header), so any brief
+that asks for `/var/log/...` or `/etc/swarm/...` from outside the guest is
+asking for something unobtainable without falling back to a debug build — and a
+debug build has a different launch measurement, so it cannot stand in.
+
+What makes it testable is SUP-376: `sp-boot-attempt.sh` publishes each unit's
+verdict *and its elapsed seconds* into a health record that
+`:9180/api/v1/nodeHealth` serves on any build. Every duration quoted above came
+from there rather than from a log file. One residual limit to be honest about:
+that surface proves the *behaviour* — that the import ran and how long it took —
+not the contents of a log line, so "the tag resolved to `pin-077ba74c`" is
+established by `baked_artifacts.sh` and by the import happening at all, not by
+reading `swarm-init.log`.
 
 ### Regression tests that prove it
 
