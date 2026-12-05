@@ -3,6 +3,17 @@
 ## Overview
 The Super Protocol confidential virtual machine image.
 
+### Deploy a Super Swarm on Azure in one click
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FSuper-Protocol%2Fsp-vm%2Fmain%2Fscripts%2Fazure%2Ftemplate%2FmainTemplate.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2FSuper-Protocol%2Fsp-vm%2Fmain%2Fscripts%2Fazure%2Ftemplate%2FcreateUiDefinition.json)
+
+Three or more confidential VMs that assemble themselves into one Swarm, with no
+Super Protocol credential anywhere in the configuration and no orchestrator
+driving the bring-up. You need a confidential VM vCPU quota, a domain you
+control, and one DNS delegation afterwards.
+[`scripts/azure/template/README.md`](scripts/azure/template/README.md) is the
+guide; `docs/09-self-assembly.md` is the design.
+
 ## Build
 To make possible use `mount`, `losetup`, etc. inside chroot during the Docker build process we need to create an appropriate builder:
 ```bash
@@ -203,6 +214,10 @@ Cloud-specific helpers live in `scripts/<cloud>/`:
   itself by default, like the GCP script (git-ignored).
 - `scripts/azure/cluster.sh`: start a whole Swarm cluster — bootstrap and join
   nodes, TDX and SEV-SNP mixed — add nodes to it and delete it.
+- `scripts/azure/template/`: the one-click ARM/Bicep template and its portal
+  form. Unlike `cluster.sh` it needs no operator and no credential: the nodes
+  self-assemble (`docs/09-self-assembly.md`), so the whole cluster is one
+  deployment.
 
 Every Azure script has a `*_docker.sh` twin that runs it in a container with
 all the tools, so the host needs only Docker and an `az login` session.
@@ -472,6 +487,37 @@ specification, the cluster CA, the rendered configs — they contain the
 template's secrets — and a log of every `mrEnclave` seen. Without it, `add`
 takes the defaults and template from `--spec`, or `--provider-config` and
 `--release`.
+
+### One-click cluster (ARM template)
+
+[`scripts/azure/template/`](scripts/azure/template/README.md) does the same job
+as `cluster.sh up` with nothing driving it: one ARM deployment creates the
+network and N confidential VMs in parallel, and the nodes form the cluster
+themselves — CA discovery from a static peer list, one declared seed, a
+deadline instead of an external one-shot marker
+([`docs/09-self-assembly.md`](docs/09-self-assembly.md)).
+
+The differences from `cluster.sh` worth knowing:
+
+| | `cluster.sh` | the template |
+|---|---|---|
+| who assembles the cluster | the script, node by node, holding the CA | the nodes, in parallel, discovering it |
+| `provider_config` | a `tar.gz` in a per-VM storage account, re-downloaded every boot | inline in `userData`, so nothing can expire |
+| credentials in the config | `github.token`, PowerDNS key, ACME EAB, OAuth fragment | none |
+| DNS | written into our PowerDNS | the customer publishes one delegation |
+| image | any `--release` | one pinned release whose `mrEnclave` values are in the registry |
+
+```bash
+az group create -n my-swarm -l eastus
+az deployment group create -g my-swarm -n swarm \
+  --template-file scripts/azure/template/mainTemplate.json \
+  --parameters clusterIdentity=new baseDomain=example.com clusterName=my-swarm
+az deployment group show -g my-swarm -n swarm --query properties.outputs -o json
+```
+
+`mainTemplate.json` is compiled from `main.bicep` and committed, because neither
+the button nor the Marketplace can compile Bicep; regenerate it with
+`scripts/azure/template/build.sh`.
 
 ## References
 Some parts of the code, including [kernel configs](src/kernel/files/configs/fragments), were taken from or inspired by [Kata Containers](https://github.com/kata-containers/kata-containers), which is distributed under the [Apache-2.0 license](https://github.com/kata-containers/kata-containers/blob/main/LICENSE).

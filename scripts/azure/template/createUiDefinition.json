@@ -1,0 +1,361 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/0.1.2-preview/CreateUIDefinition.MultiVm.json#",
+  "handler": "Microsoft.Azure.CreateUIDef",
+  "version": "0.1.2-preview",
+  "parameters": {
+    "config": {
+      "basics": {
+        "location": {
+          "label": "Region",
+          "toolTip": "The pinned sp-vm image version is replicated only to these regions, and a VM can boot a gallery image only where it exists. Ask Super Protocol to replicate the release to another region if you need one.",
+          "allowedValues": [
+            "eastus",
+            "westus3"
+          ],
+          "visible": true
+        }
+      }
+    },
+    "basics": [
+      {
+        "name": "introduction",
+        "type": "Microsoft.Common.InfoBox",
+        "visible": true,
+        "options": {
+          "icon": "Info",
+          "text": "This deploys a Super Swarm: three or more Azure confidential VMs that assemble themselves into one cluster, with no Super Protocol credential anywhere in the configuration. One manual step is left afterwards — publishing a DNS delegation in your own domain, from the records this deployment outputs. Until you do, the cluster cannot obtain a TLS certificate and its UI stays unreachable.",
+          "uri": "https://github.com/Super-Protocol/sp-vm/blob/main/scripts/azure/template/README.md"
+        }
+      },
+      {
+        "name": "clusterName",
+        "type": "Microsoft.Common.TextBox",
+        "label": "Cluster name",
+        "defaultValue": "super-swarm",
+        "toolTip": "Prefix of every resource in this deployment and of every node name inside the Swarm.",
+        "constraints": {
+          "required": true,
+          "regex": "^[a-z][a-z0-9-]{2,29}$",
+          "validationMessage": "3 to 30 characters: a lower-case letter, then lower-case letters, digits or hyphens."
+        },
+        "visible": true
+      },
+      {
+        "name": "baseDomain",
+        "type": "Microsoft.Common.TextBox",
+        "label": "Your domain",
+        "defaultValue": "",
+        "toolTip": "A domain whose DNS you control, for example example.com. The cluster becomes authoritative for a generated subdomain of it once you publish the delegation this deployment outputs.",
+        "constraints": {
+          "required": true,
+          "regex": "^(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(\\.(?!-)[a-zA-Z0-9-]{1,63}(?<!-))+$",
+          "validationMessage": "A domain name you control, for example example.com."
+        },
+        "visible": true
+      }
+    ],
+    "steps": [
+      {
+        "name": "nodes",
+        "label": "Cluster nodes",
+        "elements": [
+          {
+            "name": "quotaNotice",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": true,
+            "options": {
+              "icon": "Warning",
+              "text": "Confidential VM sizes have their own vCPU quota, and a subscription that has never run one usually has none. Three Standard_DC8as_v5 nodes need 24 vCPUs of the 'Standard DCASv5 Family' quota; three Standard_DC8es_v6 nodes need 24 of 'Standard DCEV6 Family'. The region's 'Total Regional vCPUs' has to have room for them as well. Request the quota before deploying — otherwise the deployment fails part-way, after the network has been created.",
+              "uri": "https://learn.microsoft.com/azure/quotas/per-vm-quota-requests"
+            }
+          },
+          {
+            "name": "placementNotice",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": true,
+            "options": {
+              "icon": "Info",
+              "text": "Confidential sizes exist in a subset of each region's zones, and the subset differs per platform. Measured 2026-12-05: in East US, Standard_DC*as_v5 (AMD SEV-SNP) is offered in zones 1 and 2, and no Standard_DC*es_v6 at all; in West US 3, Standard_DC*es_v6 (Intel TDX) is offered in zone 3 only, and no Standard_DC*as_v5. Pick zones the chosen size actually has, or clear the selection to deploy without zones."
+            }
+          },
+          {
+            "name": "vmSize",
+            "type": "Microsoft.Common.DropDown",
+            "label": "Node size",
+            "defaultValue": "Standard_DC8as_v5 - AMD SEV-SNP, 8 vCPU / 32 GB",
+            "toolTip": "Every node of one deployment uses the same size. Standard_DC*as_v5 is AMD SEV-SNP, Standard_DC*es_v6 is Intel TDX.",
+            "constraints": {
+              "required": true,
+              "allowedValues": [
+                {
+                  "label": "Standard_DC4as_v5 - AMD SEV-SNP, 4 vCPU / 16 GB",
+                  "value": "Standard_DC4as_v5"
+                },
+                {
+                  "label": "Standard_DC8as_v5 - AMD SEV-SNP, 8 vCPU / 32 GB",
+                  "value": "Standard_DC8as_v5"
+                },
+                {
+                  "label": "Standard_DC16as_v5 - AMD SEV-SNP, 16 vCPU / 64 GB",
+                  "value": "Standard_DC16as_v5"
+                },
+                {
+                  "label": "Standard_DC32as_v5 - AMD SEV-SNP, 32 vCPU / 128 GB",
+                  "value": "Standard_DC32as_v5"
+                },
+                {
+                  "label": "Standard_DC4es_v6 - Intel TDX, 4 vCPU / 16 GB",
+                  "value": "Standard_DC4es_v6"
+                },
+                {
+                  "label": "Standard_DC8es_v6 - Intel TDX, 8 vCPU / 32 GB",
+                  "value": "Standard_DC8es_v6"
+                },
+                {
+                  "label": "Standard_DC16es_v6 - Intel TDX, 16 vCPU / 64 GB",
+                  "value": "Standard_DC16es_v6"
+                },
+                {
+                  "label": "Standard_DC32es_v6 - Intel TDX, 32 vCPU / 128 GB",
+                  "value": "Standard_DC32es_v6"
+                }
+              ]
+            },
+            "visible": true
+          },
+          {
+            "name": "nodeCount",
+            "type": "Microsoft.Common.Slider",
+            "label": "Number of nodes",
+            "defaultValue": 3,
+            "min": 3,
+            "max": 9,
+            "showStepMarkers": true,
+            "toolTip": "Three is the minimum a Swarm forms with. More nodes survive more individual failures, but no cluster survives losing all of its nodes at once.",
+            "constraints": {
+              "required": true
+            },
+            "visible": true
+          },
+          {
+            "name": "availabilityZones",
+            "type": "Microsoft.Common.DropDown",
+            "label": "Availability zones",
+            "multiselect": true,
+            "selectAll": false,
+            "defaultValue": [
+              "Zone 1",
+              "Zone 2"
+            ],
+            "toolTip": "Nodes are spread round-robin across the zones you pick, so that one zone outage cannot take the whole cluster. Clear the selection to deploy without zones, which is the only option where the chosen size is offered in none.",
+            "constraints": {
+              "required": false,
+              "allowedValues": [
+                {
+                  "label": "Zone 1",
+                  "value": "1"
+                },
+                {
+                  "label": "Zone 2",
+                  "value": "2"
+                },
+                {
+                  "label": "Zone 3",
+                  "value": "3"
+                }
+              ]
+            },
+            "visible": true
+          }
+        ]
+      },
+      {
+        "name": "dns",
+        "label": "Domain and TLS",
+        "elements": [
+          {
+            "name": "delegationNotice",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": true,
+            "options": {
+              "icon": "Info",
+              "text": "The cluster generates its own zone label and becomes authoritative for <label>.<your domain>. When the deployment finishes, its dnsDelegation output holds the exact NS and glue A records to create in your DNS. TLS is then issued by Let's Encrypt against names inside that zone, so nothing resolves and no certificate is issued until the delegation is live."
+            }
+          },
+          {
+            "name": "swarmDomain",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Swarm UI hostname (optional)",
+            "defaultValue": "",
+            "toolTip": "Leave empty for app.<generated label>.<your domain>, which is inside the delegated zone and needs no record of its own. A name outside that zone needs its own A records to the node addresses.",
+            "constraints": {
+              "required": false,
+              "regex": "^$|^(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(\\.(?!-)[a-zA-Z0-9-]{1,63}(?<!-))+$",
+              "validationMessage": "A host name, for example swarm.example.com, or empty."
+            },
+            "visible": true
+          },
+          {
+            "name": "pkiDomain",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Cluster PKI hostname (optional)",
+            "defaultValue": "",
+            "toolTip": "Leave empty for ca.<generated label>.<your domain>. Same caveat as the UI hostname.",
+            "constraints": {
+              "required": false,
+              "regex": "^$|^(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(\\.(?!-)[a-zA-Z0-9-]{1,63}(?<!-))+$",
+              "validationMessage": "A host name, for example ca.swarm.example.com, or empty."
+            },
+            "visible": true
+          }
+        ]
+      },
+      {
+        "name": "identity",
+        "label": "Cluster identity",
+        "elements": [
+          {
+            "name": "identityNotice",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": true,
+            "options": {
+              "icon": "Warning",
+              "text": "A cluster is identified by three values this deployment returns as outputs: networkId, bootstrapBefore and globalId. Keep them. Deploying again over a live cluster without them would bind a new identity into a PKI it cannot re-enrol with, and re-open the window in which its seed node may create a second, empty Swarm. Choose 'An existing cluster' and paste all three back for any later deployment of the same cluster."
+            }
+          },
+          {
+            "name": "clusterIdentity",
+            "type": "Microsoft.Common.OptionsGroup",
+            "label": "This deployment creates",
+            "defaultValue": "A new cluster",
+            "toolTip": "Nothing is minted for an existing cluster: the three values below are used as they are.",
+            "constraints": {
+              "required": true,
+              "allowedValues": [
+                {
+                  "label": "A new cluster",
+                  "value": "new"
+                },
+                {
+                  "label": "An existing cluster (redeploy)",
+                  "value": "existing"
+                }
+              ]
+            },
+            "visible": true
+          },
+          {
+            "name": "networkId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "networkId",
+            "defaultValue": "",
+            "toolTip": "The networkId output of the deployment that created this cluster.",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9a-fA-F-]{8,64}$",
+              "validationMessage": "The networkId output of the first deployment."
+            },
+            "visible": "[equals(steps('identity').clusterIdentity, 'existing')]"
+          },
+          {
+            "name": "bootstrapBefore",
+            "type": "Microsoft.Common.TextBox",
+            "label": "bootstrapBefore",
+            "defaultValue": "",
+            "toolTip": "The bootstrapBefore output of the deployment that created this cluster. A fresh value re-opens the cluster's creation window.",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+              "validationMessage": "An RFC 3339 instant, for example 2026-12-05T03:34:20Z."
+            },
+            "visible": "[equals(steps('identity').clusterIdentity, 'existing')]"
+          },
+          {
+            "name": "globalId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "globalId",
+            "defaultValue": "",
+            "toolTip": "The globalId output of the deployment that created this cluster. It is the label of the DNS zone you delegated.",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9a-z]{1,32}$",
+              "validationMessage": "The globalId output of the first deployment: lower-case letters and digits."
+            },
+            "visible": "[equals(steps('identity').clusterIdentity, 'existing')]"
+          }
+        ]
+      },
+      {
+        "name": "advanced",
+        "label": "Advanced",
+        "elements": [
+          {
+            "name": "pinNotice",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": true,
+            "options": {
+              "icon": "Info",
+              "text": "These defaults are a matched pair: the image is a release build whose measurements are in the trusted registry, and the services version is the first immutable release that runs on a node holding no credential. Change them only on Super Protocol's instruction."
+            }
+          },
+          {
+            "name": "imageId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "sp-vm image",
+            "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/517.0.0",
+            "toolTip": "A Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id.",
+            "constraints": {
+              "required": true,
+              "regex": "^/[A-Za-z0-9._/-]+$",
+              "validationMessage": "An Azure image version identifier."
+            },
+            "visible": true
+          },
+          {
+            "name": "servicesVersion",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Swarm services version",
+            "defaultValue": "v0.0.86",
+            "toolTip": "The pinned Super Swarm services bundle. Fetched from a public site, so it needs egress but no credential.",
+            "constraints": {
+              "required": true,
+              "regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+              "validationMessage": "A pinned version, for example v0.0.86."
+            },
+            "visible": true
+          },
+          {
+            "name": "stateDiskSizeGb",
+            "type": "Microsoft.Common.TextBox",
+            "label": "State disk size (GB)",
+            "defaultValue": "300",
+            "toolTip": "300 GB of Premium SSD is a P20, the tier the boot-time image import was measured on: 149 s on TDX and 184 s on SEV-SNP against an 840 s cap. A smaller disk is a slower tier nobody has measured, so 300 is the floor.",
+            "constraints": {
+              "required": true,
+              "regex": "^([3-9][0-9]{2}|[1-9][0-9]{3,4})$",
+              "validationMessage": "At least 300 GB."
+            },
+            "visible": true
+          }
+        ]
+      }
+    ],
+    "outputs": {
+      "location": "[location()]",
+      "clusterName": "[basics('clusterName')]",
+      "baseDomain": "[basics('baseDomain')]",
+      "vmSize": "[steps('nodes').vmSize]",
+      "nodeCount": "[steps('nodes').nodeCount]",
+      "availabilityZones": "[steps('nodes').availabilityZones]",
+      "swarmDomain": "[steps('dns').swarmDomain]",
+      "pkiDomain": "[steps('dns').pkiDomain]",
+      "clusterIdentity": "[steps('identity').clusterIdentity]",
+      "networkId": "[if(equals(steps('identity').clusterIdentity, 'existing'), steps('identity').networkId, '')]",
+      "bootstrapBefore": "[if(equals(steps('identity').clusterIdentity, 'existing'), steps('identity').bootstrapBefore, '')]",
+      "globalId": "[if(equals(steps('identity').clusterIdentity, 'existing'), steps('identity').globalId, '')]",
+      "imageId": "[steps('advanced').imageId]",
+      "servicesVersion": "[steps('advanced').servicesVersion]",
+      "stateDiskSizeGb": "[int(steps('advanced').stateDiskSizeGb)]"
+    }
+  }
+}

@@ -9,6 +9,10 @@ name: guest script tests
 # scripts also fix the lifetime of every certificate a swarm will ever hold, and
 # nothing renews the chain (SUP-653), so the lifetime guard runs here too.
 #
+# scripts/azure/template is the one-click ARM template, which writes a node's
+# whole config itself: the same class of fault, reachable from a published
+# button rather than from an operator's shell (SUP-984).
+#
 # src/swarm-scripts runs on the same boot and decides the swarm's long-lived
 # secrets. Writing one of them twice rotates a key the swarm is already using
 # (SUP-700), which only shows up as a node that can no longer join — so those
@@ -21,6 +25,7 @@ on:
       - 'src/swarm-scripts/**'
       - 'scripts/azure/cluster.sh'
       - 'scripts/azure/cluster_config.py'
+      - 'scripts/azure/template/**'
       - '.github/workflows/guest-script-tests.yml'
   push:
     branches: [main]
@@ -30,6 +35,7 @@ on:
       - 'src/swarm-scripts/**'
       - 'scripts/azure/cluster.sh'
       - 'scripts/azure/cluster_config.py'
+      - 'scripts/azure/template/**'
 
 permissions:
   contents: read
