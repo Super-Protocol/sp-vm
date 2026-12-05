@@ -9,9 +9,10 @@ This chapter is a *design record*, not a description of shipped behaviour.
 Section 0 describes what exists, with a file and line reference for every claim;
 everything after it was a proposal when this was written.
 
-**D1, D2 and D3 have since shipped** — SUP-981 and SUP-982 — and each of those
-sections carries an "as implemented" subsection naming what the code does and
-where it deviates. D4–D7 are still proposals.
+**D1, D2, D3, D4, D5 and D7 have since shipped** — SUP-981, SUP-982, SUP-983
+and SUP-984 — and each of those sections carries an "as implemented"
+subsection naming what the code does and where it deviates. D6 is still a
+proposal.
 
 The goal is that a customer can create a Super Swarm from a single ARM/Bicep
 deployment: N confidential VMs created in parallel, with one static peer list,
@@ -642,6 +643,41 @@ cluster is required to pass back in. A redeploy with the original values is
 then a no-op on both fields; a redeploy without them must fail the parameter
 check rather than quietly mint new ones.
 
+### As implemented (SUP-984)
+
+`scripts/azure/template/main.bicep` carries the three identity values
+(`networkId`, `bootstrapBefore`, `globalId` — D5's correction added the third)
+as parameters that default to empty, publishes all three as outputs and as tags
+on the cluster's VNet, and takes a fourth, `clusterIdentity`, with **no default
+value** and only two allowed values, `new` or `existing`. Anything other than
+"all three supplied" or "none supplied with `clusterIdentity: new`" fails
+template evaluation, which is before a single resource is touched and is what
+`az deployment group what-if` reports too. ARM has no assertion, so the guard
+is `int()` of the failure message: it fails the same evaluation and, unlike
+`json()`, quotes its argument back, so the reason reaches the customer. It sits
+on the value every node's `networkID` is read from, so it cannot be optimised
+out.
+
+Two deviations from this section, both deliberate:
+
+- **`networkID` and `global_id` are not `newGuid()`.** They are derived from
+  the resource group's id and the cluster name, so a deployment that re-mints
+  them re-derives the *same* values and the cluster survives the mistake even
+  when the guard is bypassed by re-selecting `new`. Two clusters still cannot
+  collide: the resource group's id is in the hash. Only `bootstrap_before` has
+  no stable source, and it is therefore the one value a redeploy really has to
+  carry back — which is worth knowing when reading the failure message, because
+  it is the only one of the three whose loss is unrecoverable.
+- **"Separate availability zones" is not always available.** Measured
+  2026-12-05: `eastus` offers `Standard_DC*as_v5` in zones 1 and 2 and no
+  `Standard_DC*es_v6` at all; `westus3` offers `Standard_DC*es_v6` in zone 3
+  only and no `Standard_DC*as_v5`. The template's default — `eastus`,
+  `Standard_DC8as_v5`, zones `1,2` — spreads three nodes as 1, 2, 1, which is
+  as separate as Azure currently allows there. TDX in `westus3` runs in a
+  single zone, and the template documents that this means a zone outage takes
+  the cluster. The zone list is a parameter, so a region with three zones for
+  the chosen size needs no template change.
+
 ---
 
 ## D4. Private credentials in `provider_config`
@@ -984,10 +1020,51 @@ base36 id into `SwarmIdPointer` on first run
 (`swarm-cloud/apps/swarm-node/src/app/workers/swarm-id/swarm-id-worker.service.ts:48-80`)
 — so the template must surface it to the customer after deployment (an ARM
 output read from a node, or the UI's first screen) rather than ask for it up
-front. **This is the one manual step the one-click flow cannot remove**, and
-SUP-984 must design where the customer reads the values from.
+front. SUP-984 must design where the customer reads the values from.
 
 TLS: Let's Encrypt, no EAB (D4.3), `http-01` against the records above.
+
+### Correction (SUP-984): the template generates `global_id`, and there is only one record set
+
+This section said that waiting for the cluster to generate `global_id` was "the
+one manual step the one-click flow cannot remove". That was wrong twice.
+
+**The cluster does not have to generate it.** `global_id` set in the provider
+config is honoured all the way through — `00-initialize-secrets.sh:110-123`
+writes it into `SwarmIdPointer` before the leader's worker would, and the
+worker then finds the row already there and leaves it alone
+(`swarm-id-worker.service.ts:56-64`). QA on the SUP-983 build confirmed it end
+to end: the `knot` zone, `gw.dyn.<global_id>` and the gatekeeper URLs in
+`/api/config` all follow the configured value (CTO, 2026-12-05). So the
+template generates it, writes it into every node's config and returns it as a
+deployment output, together with the exact records to publish. Because the
+template generates it from its own resource group's id, two clusters can never
+share one — which the cluster-side random id could not promise.
+
+**And there is one record set, not two.** `swarm_domain` and `pki_domain`
+default to `app.<global_id>.<base_domain>` and `ca.<global_id>.<base_domain>`,
+which is what `dns-manager` computes when they are unset
+(`services/dns-manager/main.py:489-497`). Both are *inside* the delegated zone,
+so they need no record of their own: the `NS` + glue set is the whole manual
+step. The second record set is only needed by a customer who overrides either
+name with something outside the zone.
+
+The delegation the template outputs names the zone's name servers `ns1..nsN`
+rather than the cluster's own, which are MD5-derived labels of node ids that do
+not exist until the Swarm forms (`services/knot/main.py:235-269`). The names
+are in-bailiwick, so a resolver can only reach them through the glue the parent
+zone hands out with the referral and never asks the child to confirm them;
+`knot` also serves its own `NS` set for the same zone, which resolvers prefer
+once they have it. Both sets point at the same addresses. The cost of the
+template's names is that the glue is static: a node replaced with a new public
+address needs the customer's `A` record updated by hand, which the template
+documents. `knot`'s own set follows the cluster on its own.
+
+Only one delegation is needed, not two. `dns-manager` delegates
+`dyn.<global_id>.<base_domain>` separately from the parent PowerDNS zone, but
+`knot`'s own zone file cuts `dyn` out with an in-zone `NS` + glue pair
+(`services/knot/main.py:400-414`), so a resolver that has followed the parent's
+single delegation finds the `dyn` child from the cluster itself.
 
 ### Rejected for the first release: a Super Protocol registration service
 
@@ -1113,6 +1190,18 @@ class from the one-click path, and it makes the config as durable as the VM.
 the customer's own subscription. That is acceptable for a config with no
 secret in it, and is a further reason D4 must land before the template does.
 
+### As implemented (SUP-984)
+
+The new shape is `{"provider_config":{"inline":{"<path>":"<base64>"}}}` — a map
+of path relative to `/sp` to the file's contents, base64 so that a YAML
+document survives the trip through JSON unchanged. There is no digest, because
+there is nothing to fetch: the bytes travel inside the descriptor. Both shapes
+stage into the same directory and are installed by the same code, so neither
+can populate `/sp` in a way the other does not, and a path that would escape
+`/sp` is refused rather than sanitised — whoever can write `userData` must not
+be able to write the rootfs. The one-click template sends exactly one file,
+`swarm/config.yaml`, about 1 KB against Azure's 64 KB cap.
+
 ---
 
 ## Breakdown into stage-2 sub-issues
@@ -1144,7 +1233,8 @@ decided or corrected:
   (CTO decision, 2026-12-02). No repository or package visibility changes, and
   `tags.*` / `github.token` stay as optional operator overrides. Note that the
   image measurement changes, so the release needs a new signature.
-- **SUP-984** (Bicep template) — gains four requirements from this record:
+- **SUP-984** (Bicep template, shipped) — gained four requirements from this
+  record:
   generate `networkID` with `newGuid()` per deployment (D2), set
   `bootstrap_before` to deployment time + 2 h and `seed: true` on index 0 only
   (D3), **make a redeploy idempotent** — generate `networkID` and

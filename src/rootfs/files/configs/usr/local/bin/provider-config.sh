@@ -7,8 +7,18 @@ set -euo pipefail
 #   - on-premise: the initramfs already mounted a disk labelled provider_config
 #     at /sp, so there is nothing to do here;
 #   - GCP: credentials arrive as instance metadata and /sp is a live s3fs mount;
-#   - Azure: userData carries a blob URL, the archive is downloaded once and
-#     unpacked into /sp (which lives on the encrypted state disk).
+#   - Azure: userData carries the config, in one of two descriptor shapes, and
+#     /sp (which lives on the encrypted state disk) is populated from it:
+#       {"provider_config":{"url","sha256"}}  an archive in a storage account,
+#         downloaded once and checked against the digest. What
+#         scripts/azure/run_custom_conf_vm.sh and cluster.sh use;
+#       {"provider_config":{"inline":{"<path>":"<base64>"}}}  the files
+#         themselves, carried in userData. What the one-click ARM template uses
+#         (scripts/azure/template, docs/09-self-assembly.md D7): once the config
+#         holds no secret it needs no storage account, no SAS and no expiry, so
+#         it cannot go missing before a reboot the way an archive can (SUP-343).
+#         There is no digest because there is nothing to fetch - the bytes
+#         travel inside the descriptor, and userData is as durable as the VM.
 
 log() { echo "[provider-config] $*"; }
 log_err() { echo "[provider-config] ERROR: $*" >&2; }
@@ -73,28 +83,85 @@ detect_cloud() {
 }
 
 do_azure() {
-    local user_data descriptor url sha256
+    local user_data descriptor
 
     user_data="$(curl -sf --max-time 10 -H 'Metadata: true' \
         "${AZURE_IMDS_COMPUTE}/userData?api-version=2021-01-01&format=text" || true)"
     if [[ -z "$user_data" ]]; then
         log_err "Azure userData is empty — no provider_config was supplied when the VM was created."
-        log_err "Recreate the VM with scripts/azure/run_custom_conf_vm.sh."
+        log_err "Recreate the VM with scripts/azure/run_custom_conf_vm.sh, or redeploy the ARM template."
         exit 1
     fi
 
     descriptor="$(printf '%s' "$user_data" | base64 -d 2>/dev/null || true)"
+
+    # /run is tmpfs, so a payload never touches unencrypted storage; /sp is on
+    # the LUKS-encrypted state disk. Both shapes stage into the same directory
+    # and are installed by the same code, so neither can populate /sp in a way
+    # the other does not.
+    umask 077
+    STAGE_DIR="$(mktemp -d "${STAGE_ROOT}/provider-config.XXXXXX")"
+    mkdir -p "${STAGE_DIR}/unpacked"
+
+    if printf '%s' "$descriptor" | jq -e '.provider_config.inline | objects' >/dev/null 2>&1; then
+        stage_inline "$descriptor"
+    elif printf '%s' "$descriptor" | jq -e '.provider_config | has("url")' >/dev/null 2>&1; then
+        stage_archive "$descriptor"
+    else
+        log_err "Azure userData carries no provider_config descriptor this image understands."
+        log_err "Expected either {\"provider_config\":{\"url\",\"sha256\"}} (an archive in a"
+        log_err "storage account) or {\"provider_config\":{\"inline\":{\"<path>\":\"<base64>\"}}}"
+        log_err "(the files themselves)."
+        exit 1
+    fi
+
+    install_staged
+}
+
+# The config in userData itself. Every value is base64 so that a YAML document
+# survives the trip through JSON unchanged, and every key is a path relative to
+# /sp.
+stage_inline() {
+    local descriptor="$1" count path content target
+
+    count="$(printf '%s' "$descriptor" | jq -r '.provider_config.inline | length')"
+    if [[ "$count" -eq 0 ]]; then
+        log_err "The inline provider_config descriptor is empty — this node would boot blank."
+        exit 1
+    fi
+    log "Installing ${count} inline provider_config file(s) from userData"
+
+    while IFS= read -r path; do
+        # A path out of /sp would let whoever writes userData overwrite the
+        # rootfs. Nothing legitimate needs one, so reject rather than sanitise.
+        case "/${path}/" in
+            "//"|*/../*) log_err "Refusing inline provider_config path '${path}': it must be a non-empty path relative to ${SP_DIR}, with no '..' component."; exit 1 ;;
+        esac
+        case "$path" in
+            /*) log_err "Refusing inline provider_config path '${path}': it must be relative to ${SP_DIR}, not absolute."; exit 1 ;;
+        esac
+
+        target="${STAGE_DIR}/unpacked/${path}"
+        mkdir -p "$(dirname "$target")"
+        content="$(printf '%s' "$descriptor" | jq -r --arg p "$path" '.provider_config.inline[$p]')"
+        if ! printf '%s' "$content" | base64 -d >"$target" 2>/dev/null; then
+            log_err "Inline provider_config file '${path}' is not valid base64 — refusing to write a truncated config."
+            exit 1
+        fi
+        log "  ${path} ($(wc -c <"$target") bytes)"
+    done < <(printf '%s' "$descriptor" | jq -r '.provider_config.inline | keys_unsorted[]')
+}
+
+# The archive in a per-VM storage account, reached through a read-only SAS URL.
+stage_archive() {
+    local descriptor="$1" url sha256
+
     url="$(printf '%s' "$descriptor" | jq -r '.provider_config.url // empty' 2>/dev/null || true)"
     sha256="$(printf '%s' "$descriptor" | jq -r '.provider_config.sha256 // empty' 2>/dev/null || true)"
     if [[ -z "$url" ]] || [[ -z "$sha256" ]]; then
         log_err "Azure userData does not carry a provider_config descriptor (expected .provider_config.url and .sha256)."
         exit 1
     fi
-
-    # /run is tmpfs, so the payload never touches unencrypted storage; /sp is on
-    # the LUKS-encrypted state disk.
-    umask 077
-    STAGE_DIR="$(mktemp -d "${STAGE_ROOT}/provider-config.XXXXXX")"
 
     log "Downloading provider_config archive"
     local http_code=""
@@ -128,12 +195,13 @@ do_azure() {
         exit 1
     fi
 
-    # Unpack to a staging directory and only then populate /sp: a non-empty /sp
-    # is the idempotence guard, so a half-extracted /sp would permanently
-    # short-circuit every retry.
-    mkdir -p "${STAGE_DIR}/unpacked"
     tar -xzf "${STAGE_DIR}/payload.tar.gz" -C "${STAGE_DIR}/unpacked" --no-same-owner
+}
 
+# Populate /sp from the staging directory, and only from a complete one: a
+# non-empty /sp is the idempotence guard, so a half-written /sp would
+# permanently short-circuit every retry.
+install_staged() {
     mkdir -p "$SP_DIR"
     cp -a "${STAGE_DIR}/unpacked/." "${SP_DIR}/"
     chown -R root:root "$SP_DIR"

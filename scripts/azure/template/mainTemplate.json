@@ -1,0 +1,698 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.49.2.45890",
+      "templateHash": "7716367208451574106"
+    }
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for every resource of the cluster. The pinned sp-vm image version has to be replicated to it — see the README for the regions the current pin covers."
+      }
+    },
+    "clusterName": {
+      "type": "string",
+      "defaultValue": "super-swarm",
+      "minLength": 3,
+      "maxLength": 30,
+      "metadata": {
+        "description": "Name of the cluster: the prefix of every resource and of each node name inside the Swarm. Lower-case letters, digits and hyphens."
+      }
+    },
+    "nodeCount": {
+      "type": "int",
+      "defaultValue": 3,
+      "minValue": 3,
+      "maxValue": 9,
+      "metadata": {
+        "description": "Number of confidential VMs. Three is the minimum a Swarm forms with; the cluster does not survive losing all of them at once, whatever the count."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_DC8as_v5",
+      "allowedValues": [
+        "Standard_DC4as_v5",
+        "Standard_DC8as_v5",
+        "Standard_DC16as_v5",
+        "Standard_DC32as_v5",
+        "Standard_DC4es_v6",
+        "Standard_DC8es_v6",
+        "Standard_DC16es_v6",
+        "Standard_DC32es_v6"
+      ],
+      "metadata": {
+        "description": "Confidential VM size. Standard_DC*es_v6 is Intel TDX, Standard_DC*as_v5 is AMD SEV-SNP. One deployment uses one size for every node, and the size decides which regions and zones can host it."
+      }
+    },
+    "availabilityZones": {
+      "type": "array",
+      "defaultValue": [
+        "1",
+        "2"
+      ],
+      "metadata": {
+        "description": "Availability zones the nodes are spread across, round-robin. The default spreads them so that one zone outage cannot take the whole cluster (ADR D3, \"Known limits\"). Pass [] only where the chosen size exists in no zone at all; a confidential size is offered in a subset of each region's zones, so check the README table first."
+      }
+    },
+    "stateDiskSizeGb": {
+      "type": "int",
+      "defaultValue": 300,
+      "minValue": 300,
+      "maxValue": 4096,
+      "metadata": {
+        "description": "State disk size in GB. 300 GB of Premium SSD is a P20, which is the tier swarm-images-load was measured on: 149 s (TDX) and 184 s (SEV-SNP) against its 840 s cap. A 100 GB disk is a P10 — a quarter of the IOPS — and nobody has measured the import there, so the floor is 300 and not lower."
+      }
+    },
+    "imageId": {
+      "type": "string",
+      "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/517.0.0",
+      "metadata": {
+        "description": "sp-vm image to boot. A full Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id. The pin must be a release build whose mrEnclave values are already in the trusted registry."
+      }
+    },
+    "servicesVersion": {
+      "type": "string",
+      "defaultValue": "v0.0.86",
+      "metadata": {
+        "description": "Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — \"develop\" is republished in place."
+      }
+    },
+    "baseDomain": {
+      "type": "string",
+      "metadata": {
+        "description": "A domain you control, e.g. example.com. The cluster becomes authoritative for <globalId>.<baseDomain> once you publish the NS + glue delegation this deployment outputs; TLS is Let's Encrypt against those names."
+      }
+    },
+    "swarmDomain": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Hostname of the Swarm UI and API. Empty means app.<globalId>.<baseDomain>, which is inside the delegated zone and therefore needs no DNS record of its own. A name outside that zone needs its own A records to the node addresses."
+      }
+    },
+    "pkiDomain": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Hostname of the cluster PKI. Empty means ca.<globalId>.<baseDomain>, inside the delegated zone. Same caveat as swarmDomain."
+      }
+    },
+    "clusterIdentity": {
+      "type": "string",
+      "allowedValues": [
+        "new",
+        "existing"
+      ],
+      "metadata": {
+        "description": "`new` for the first deployment of this cluster: the identity below is minted and returned as outputs. `existing` for every later deployment of the SAME cluster: networkId, bootstrapBefore and globalId must all be passed back from those outputs, and nothing is minted."
+      }
+    },
+    "networkId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Cluster network id, from the first deployment's networkId output. Leave empty only when clusterIdentity is `new`."
+      }
+    },
+    "bootstrapBefore": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Seed creation deadline (RFC 3339), from the first deployment's bootstrapBefore output. Leave empty only when clusterIdentity is `new`."
+      }
+    },
+    "globalId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Cluster global id — the label of its DNS zone — from the first deployment's globalId output. Leave empty only when clusterIdentity is `new`."
+      }
+    },
+    "mintedBootstrapBefore": {
+      "type": "string",
+      "defaultValue": "[dateTimeAdd(utcNow('yyyy-MM-dd''T''HH:mm:ss''Z'''), 'PT2H')]",
+      "metadata": {
+        "description": "INTERNAL. utcNow() is legal only in a parameter default, so the minted deadline has to be a parameter. Never pass it: pass bootstrapBefore instead."
+      }
+    }
+  },
+  "variables": {
+    "copy": [
+      {
+        "name": "nodeNames",
+        "count": "[length(range(0, parameters('nodeCount')))]",
+        "input": "[format('{0}-node-{1}', parameters('clusterName'), add(range(0, parameters('nodeCount'))[copyIndex('nodeNames')], 1))]"
+      },
+      {
+        "name": "nodeZones",
+        "count": "[length(range(0, parameters('nodeCount')))]",
+        "input": "[variables('zoneList')[mod(range(0, parameters('nodeCount'))[copyIndex('nodeZones')], length(variables('zoneList')))]]"
+      }
+    ],
+    "identitySuppliedCount": "[add(add(if(empty(parameters('networkId')), 0, 1), if(empty(parameters('bootstrapBefore')), 0, 1)), if(empty(parameters('globalId')), 0, 1))]",
+    "identitySupplied": "[equals(variables('identitySuppliedCount'), 3)]",
+    "identityAbsent": "[equals(variables('identitySuppliedCount'), 0)]",
+    "mintedNetworkId": "[guid(resourceGroup().id, parameters('clusterName'))]",
+    "mintedGlobalId": "[toLower(substring(replace(guid(resourceGroup().id, parameters('clusterName'), 'global-id'), '-', ''), 0, 16))]",
+    "effectiveNetworkId": "[if(variables('identitySupplied'), parameters('networkId'), variables('mintedNetworkId'))]",
+    "effectiveGlobalId": "[if(variables('identitySupplied'), parameters('globalId'), variables('mintedGlobalId'))]",
+    "effectiveBootstrapBefore": "[if(variables('identitySupplied'), parameters('bootstrapBefore'), parameters('mintedBootstrapBefore'))]",
+    "identityOk": "[or(variables('identitySupplied'), and(variables('identityAbsent'), equals(parameters('clusterIdentity'), 'new')))]",
+    "identityFailure": "[format('Super Swarm parameter check failed for cluster \"{0}\": clusterIdentity is \"{1}\" but networkId / bootstrapBefore / globalId were not all supplied. Pass all three back from the first deployment outputs (clusterIdentity=existing), or pass none of them with clusterIdentity=new to create a NEW cluster. Minting them over a live cluster strands its nodes and re-opens its creation window - see scripts/azure/template/README.md.', parameters('clusterName'), parameters('clusterIdentity'))]",
+    "checkedNetworkId": "[if(variables('identityOk'), variables('effectiveNetworkId'), string(int(variables('identityFailure'))))]",
+    "clusterZone": "[format('{0}.{1}', variables('effectiveGlobalId'), parameters('baseDomain'))]",
+    "effectiveSwarmDomain": "[if(empty(parameters('swarmDomain')), format('app.{0}', variables('clusterZone')), parameters('swarmDomain'))]",
+    "effectivePkiDomain": "[if(empty(parameters('pkiDomain')), format('ca.{0}', variables('clusterZone')), parameters('pkiDomain'))]",
+    "vnetAddressPrefix": "10.0.0.0/16",
+    "subnetAddressPrefix": "10.0.0.0/24",
+    "firstHostOctet": 4,
+    "zoneList": "[if(empty(parameters('availabilityZones')), createArray('1'), parameters('availabilityZones'))]",
+    "useZones": "[not(empty(parameters('availabilityZones')))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2026-03-01",
+      "name": "[format('{0}-nsg', parameters('clusterName'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "swarm-http",
+            "properties": {
+              "description": "Gateway HTTP and the ACME http-01 challenge",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "80",
+              "access": "Allow",
+              "priority": 1000,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "swarm-https",
+            "properties": {
+              "description": "Swarm UI, API and gateway",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443",
+              "access": "Allow",
+              "priority": 1010,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "swarm-dns",
+            "properties": {
+              "description": "Knot serves the cluster zone authoritatively; TCP carries zone transfers and answers above 512 bytes",
+              "protocol": "*",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "53",
+              "access": "Allow",
+              "priority": 1020,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "swarm-gossip",
+            "properties": {
+              "description": "SwarmDB memberlist gossip, TCP and UDP",
+              "protocol": "*",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "7946",
+              "access": "Allow",
+              "priority": 1030,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "swarm-wireguard",
+            "properties": {
+              "description": "WireGuard overlay between the nodes",
+              "protocol": "Udp",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "51820",
+              "access": "Allow",
+              "priority": 1040,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "swarm-measurement-api",
+            "properties": {
+              "description": "Measurement API — how anyone verifies this node's attestation evidence",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "9180",
+              "access": "Allow",
+              "priority": 1050,
+              "direction": "Inbound"
+            }
+          },
+          {
+            "name": "swarm-pki",
+            "properties": {
+              "description": "Cluster PKI: CA discovery and node enrolment",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "9443",
+              "access": "Allow",
+              "priority": 1060,
+              "direction": "Inbound"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2026-03-01",
+      "name": "[format('{0}-vnet', parameters('clusterName'))]",
+      "location": "[parameters('location')]",
+      "tags": {
+        "sp-swarm-network-id": "[variables('checkedNetworkId')]",
+        "sp-swarm-global-id": "[variables('effectiveGlobalId')]",
+        "sp-swarm-bootstrap-before": "[variables('effectiveBootstrapBefore')]"
+      },
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "[variables('vnetAddressPrefix')]"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "nodes",
+            "properties": {
+              "addressPrefix": "[variables('subnetAddressPrefix')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-nsg', parameters('clusterName')))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-nsg', parameters('clusterName')))]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "nodePublicIp",
+        "count": "[length(range(0, parameters('nodeCount')))]"
+      },
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2026-03-01",
+      "name": "[format('{0}-pip', variables('nodeNames')[range(0, parameters('nodeCount'))[copyIndex()]])]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard"
+      },
+      "zones": "[if(variables('useZones'), createArray(variables('nodeZones')[range(0, parameters('nodeCount'))[copyIndex()]]), createArray())]",
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "publicIPAddressVersion": "IPv4",
+        "idleTimeoutInMinutes": 4
+      }
+    },
+    {
+      "copy": {
+        "name": "nodeNic",
+        "count": "[length(range(0, parameters('nodeCount')))]"
+      },
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2026-03-01",
+      "name": "[format('{0}-nic', variables('nodeNames')[range(0, parameters('nodeCount'))[copyIndex()]])]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Static",
+              "privateIPAddress": "[format('10.0.0.{0}', add(variables('firstHostOctet'), range(0, parameters('nodeCount'))[copyIndex()]))]",
+              "subnet": {
+                "id": "[format('{0}/subnets/nodes', resourceId('Microsoft.Network/virtualNetworks', format('{0}-vnet', parameters('clusterName'))))]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', variables('nodeNames')[range(0, parameters('nodeCount'))[range(0, parameters('nodeCount'))[copyIndex()]]]))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', variables('nodeNames')[range(0, parameters('nodeCount'))[range(0, parameters('nodeCount'))[copyIndex()]]]))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', format('{0}-vnet', parameters('clusterName')))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2025-04-01",
+      "name": "[format('{0}-nodes', parameters('clusterName'))]",
+      "properties": {
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "mode": "Incremental",
+        "parameters": {
+          "location": {
+            "value": "[parameters('location')]"
+          },
+          "nodeNames": {
+            "value": "[variables('nodeNames')]"
+          },
+          "nodeNicIds": {
+            "copy": [
+              {
+                "name": "value",
+                "count": "[length(range(0, parameters('nodeCount')))]",
+                "input": "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', variables('nodeNames')[range(0, parameters('nodeCount'))[range(0, parameters('nodeCount'))[copyIndex('value')]]]))]"
+              }
+            ]
+          },
+          "nodeAddresses": {
+            "copy": [
+              {
+                "name": "value",
+                "count": "[length(range(0, parameters('nodeCount')))]",
+                "input": "[reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', variables('nodeNames')[range(0, parameters('nodeCount'))[range(0, parameters('nodeCount'))[copyIndex('value')]]])), '2026-03-01').ipAddress]"
+              }
+            ]
+          },
+          "nodeZones": {
+            "value": "[variables('nodeZones')]"
+          },
+          "useZones": {
+            "value": "[variables('useZones')]"
+          },
+          "vmSize": {
+            "value": "[parameters('vmSize')]"
+          },
+          "imageId": {
+            "value": "[parameters('imageId')]"
+          },
+          "stateDiskSizeGb": {
+            "value": "[parameters('stateDiskSizeGb')]"
+          },
+          "servicesVersion": {
+            "value": "[parameters('servicesVersion')]"
+          },
+          "networkId": {
+            "value": "[variables('checkedNetworkId')]"
+          },
+          "globalId": {
+            "value": "[variables('effectiveGlobalId')]"
+          },
+          "bootstrapBefore": {
+            "value": "[variables('effectiveBootstrapBefore')]"
+          },
+          "baseDomain": {
+            "value": "[parameters('baseDomain')]"
+          },
+          "swarmDomain": {
+            "value": "[variables('effectiveSwarmDomain')]"
+          },
+          "pkiDomain": {
+            "value": "[variables('effectivePkiDomain')]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "metadata": {
+            "_generator": {
+              "name": "bicep",
+              "version": "0.49.2.45890",
+              "templateHash": "11125813046997572785"
+            }
+          },
+          "parameters": {
+            "location": {
+              "type": "string",
+              "metadata": {
+                "description": "Region of every node."
+              }
+            },
+            "nodeNames": {
+              "type": "array",
+              "metadata": {
+                "description": "Node names, in deployment order. Index 0 is the seed."
+              }
+            },
+            "nodeNicIds": {
+              "type": "array",
+              "metadata": {
+                "description": "Resource ids of the NICs, in the same order as nodeNames."
+              }
+            },
+            "nodeAddresses": {
+              "type": "array",
+              "metadata": {
+                "description": "The address each node advertises inside the Swarm, in the same order as nodeNames. Public addresses — see the call site."
+              }
+            },
+            "nodeZones": {
+              "type": "array",
+              "metadata": {
+                "description": "Availability zone per node, in the same order as nodeNames."
+              }
+            },
+            "useZones": {
+              "type": "bool",
+              "metadata": {
+                "description": "False for a deployment that pins no zone at all, in which case nodeZones is ignored."
+              }
+            },
+            "vmSize": {
+              "type": "string"
+            },
+            "imageId": {
+              "type": "string"
+            },
+            "stateDiskSizeGb": {
+              "type": "int"
+            },
+            "servicesVersion": {
+              "type": "string"
+            },
+            "networkId": {
+              "type": "string"
+            },
+            "globalId": {
+              "type": "string"
+            },
+            "bootstrapBefore": {
+              "type": "string"
+            },
+            "baseDomain": {
+              "type": "string"
+            },
+            "swarmDomain": {
+              "type": "string"
+            },
+            "pkiDomain": {
+              "type": "string"
+            }
+          },
+          "variables": {
+            "copy": [
+              {
+                "name": "providerConfigs",
+                "count": "[length(range(0, length(parameters('nodeNames'))))]",
+                "input": "[join(createArray('# /sp/swarm/config.yaml - generated by scripts/azure/template/main.bicep', '# A self-assembling node: docs/09-self-assembly.md. Holds no credential.', '', 'tags:', format('  services: \"{0}\"', parameters('servicesVersion')), '', 'pki_authority:', format('  networkID: \"{0}\"', parameters('networkId')), '  caDiscovery: peers', '', 'swarm_db:', format('  node_name: \"{0}\"', parameters('nodeNames')[range(0, length(parameters('nodeNames')))[copyIndex('providerConfigs')]]), format('  advertise_addr: \"{0}\"', parameters('nodeAddresses')[range(0, length(parameters('nodeNames')))[copyIndex('providerConfigs')]]), '  peers:', variables('peersBlock'), format('  seed: {0}', if(equals(range(0, length(parameters('nodeNames')))[copyIndex('providerConfigs')], 0), 'true', 'false')), format('  bootstrap_before: \"{0}\"', parameters('bootstrapBefore')), '', format('global_id: \"{0}\"', parameters('globalId')), format('base_domain: \"{0}\"', parameters('baseDomain')), format('swarm_domain: \"{0}\"', parameters('swarmDomain')), format('pki_domain: \"{0}\"', parameters('pkiDomain')), ''), '\n')]"
+              },
+              {
+                "name": "userDataDescriptors",
+                "count": "[length(range(0, length(parameters('nodeNames'))))]",
+                "input": "[base64(string(createObject('provider_config', createObject('inline', createObject('swarm/config.yaml', base64(variables('providerConfigs')[range(0, length(parameters('nodeNames')))[copyIndex('userDataDescriptors')]]))))))]"
+              }
+            ],
+            "gossipPort": 7946,
+            "peersBlock": "[join(map(parameters('nodeAddresses'), lambda('address', format('    - \"{0}:{1}\"', lambdaVariables('address'), variables('gossipPort')))), '\n')]",
+            "imageIdLower": "[toLower(parameters('imageId'))]",
+            "imageReference": "[if(startsWith(variables('imageIdLower'), '/communitygalleries/'), createObject('communityGalleryImageId', parameters('imageId')), if(startsWith(variables('imageIdLower'), '/sharedgalleries/'), createObject('sharedGalleryImageId', parameters('imageId')), createObject('id', parameters('imageId'))))]",
+            "clusterZone": "[format('{0}.{1}', parameters('globalId'), parameters('baseDomain'))]"
+          },
+          "resources": [
+            {
+              "copy": {
+                "name": "vm",
+                "count": "[length(range(0, length(parameters('nodeNames'))))]"
+              },
+              "type": "Microsoft.Compute/virtualMachines",
+              "apiVersion": "2026-04-01",
+              "name": "[parameters('nodeNames')[range(0, length(parameters('nodeNames')))[copyIndex()]]]",
+              "location": "[parameters('location')]",
+              "zones": "[if(parameters('useZones'), createArray(parameters('nodeZones')[range(0, length(parameters('nodeNames')))[copyIndex()]]), createArray())]",
+              "properties": {
+                "hardwareProfile": {
+                  "vmSize": "[parameters('vmSize')]"
+                },
+                "storageProfile": {
+                  "imageReference": "[variables('imageReference')]",
+                  "osDisk": {
+                    "createOption": "FromImage",
+                    "deleteOption": "Delete",
+                    "managedDisk": {
+                      "storageAccountType": "Premium_LRS",
+                      "securityProfile": {
+                        "securityEncryptionType": "VMGuestStateOnly"
+                      }
+                    }
+                  },
+                  "dataDisks": [
+                    {
+                      "lun": 0,
+                      "name": "[format('{0}-state', parameters('nodeNames')[range(0, length(parameters('nodeNames')))[copyIndex()]])]",
+                      "createOption": "Empty",
+                      "diskSizeGB": "[parameters('stateDiskSizeGb')]",
+                      "caching": "None",
+                      "deleteOption": "Delete",
+                      "managedDisk": {
+                        "storageAccountType": "Premium_LRS"
+                      }
+                    }
+                  ]
+                },
+                "networkProfile": {
+                  "networkInterfaces": [
+                    {
+                      "id": "[parameters('nodeNicIds')[range(0, length(parameters('nodeNames')))[copyIndex()]]]",
+                      "properties": {
+                        "deleteOption": "Delete"
+                      }
+                    }
+                  ]
+                },
+                "securityProfile": {
+                  "securityType": "ConfidentialVM",
+                  "uefiSettings": {
+                    "secureBootEnabled": false,
+                    "vTpmEnabled": true
+                  }
+                },
+                "userData": "[variables('userDataDescriptors')[range(0, length(parameters('nodeNames')))[copyIndex()]]]"
+              }
+            }
+          ],
+          "outputs": {
+            "dnsDelegationRecords": {
+              "type": "array",
+              "value": "[concat(map(range(0, length(parameters('nodeNames'))), lambda('i', createObject('name', format('{0}.', variables('clusterZone')), 'type', 'NS', 'ttl', 300, 'value', format('ns{0}.{1}.', add(lambdaVariables('i'), 1), variables('clusterZone'))))), map(range(0, length(parameters('nodeNames'))), lambda('i', createObject('name', format('ns{0}.{1}.', add(lambdaVariables('i'), 1), variables('clusterZone')), 'type', 'A', 'ttl', 300, 'value', parameters('nodeAddresses')[lambdaVariables('i')]))))]"
+            },
+            "dnsDelegation": {
+              "type": "string",
+              "value": "[join(concat(createArray(format('; Delegate the cluster zone to the Super Swarm, in the {0} zone:', parameters('baseDomain'))), map(range(0, length(parameters('nodeNames'))), lambda('i', format('{0}.\t300\tIN\tNS\tns{1}.{2}.', variables('clusterZone'), add(lambdaVariables('i'), 1), variables('clusterZone')))), createArray('; Glue, so a resolver can reach those name servers:'), map(range(0, length(parameters('nodeNames'))), lambda('i', format('ns{0}.{1}.\t300\tIN\tA\t{2}', add(lambdaVariables('i'), 1), variables('clusterZone'), parameters('nodeAddresses')[lambdaVariables('i')])))), '\n')]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "nodeNic",
+        "nodePublicIp"
+      ]
+    }
+  ],
+  "outputs": {
+    "clusterIdentityParameters": {
+      "type": "object",
+      "metadata": {
+        "description": "Pass these three back, with clusterIdentity=existing, on every later deployment of this cluster. Keep them: without them a redeploy is refused, and minting new ones breaks a live cluster."
+      },
+      "value": {
+        "clusterIdentity": "existing",
+        "networkId": "[variables('effectiveNetworkId')]",
+        "bootstrapBefore": "[variables('effectiveBootstrapBefore')]",
+        "globalId": "[variables('effectiveGlobalId')]"
+      }
+    },
+    "networkId": {
+      "type": "string",
+      "value": "[variables('effectiveNetworkId')]"
+    },
+    "bootstrapBefore": {
+      "type": "string",
+      "value": "[variables('effectiveBootstrapBefore')]"
+    },
+    "globalId": {
+      "type": "string",
+      "value": "[variables('effectiveGlobalId')]"
+    },
+    "clusterZone": {
+      "type": "string",
+      "metadata": {
+        "description": "The DNS zone this cluster is authoritative for, once you delegate it."
+      },
+      "value": "[variables('clusterZone')]"
+    },
+    "dnsDelegation": {
+      "type": "string",
+      "metadata": {
+        "description": "Create these records in your own DNS, in the <baseDomain> zone. This is the only manual step: until the delegation resolves, the cluster cannot get a TLS certificate and the UI stays unreachable."
+      },
+      "value": "[reference(resourceId('Microsoft.Resources/deployments', format('{0}-nodes', parameters('clusterName'))), '2025-04-01').outputs.dnsDelegation.value]"
+    },
+    "dnsDelegationRecords": {
+      "type": "array",
+      "value": "[reference(resourceId('Microsoft.Resources/deployments', format('{0}-nodes', parameters('clusterName'))), '2025-04-01').outputs.dnsDelegationRecords.value]"
+    },
+    "swarmUiUrl": {
+      "type": "string",
+      "value": "[uri(format('https://{0}', variables('effectiveSwarmDomain')), '/')]"
+    },
+    "swarmDomain": {
+      "type": "string",
+      "value": "[variables('effectiveSwarmDomain')]"
+    },
+    "pkiDomain": {
+      "type": "string",
+      "value": "[variables('effectivePkiDomain')]"
+    },
+    "nodePublicIpAddresses": {
+      "type": "array",
+      "copy": {
+        "count": "[length(range(0, parameters('nodeCount')))]",
+        "input": "[reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', variables('nodeNames')[range(0, parameters('nodeCount'))[range(0, parameters('nodeCount'))[copyIndex()]]])), '2026-03-01').ipAddress]"
+      }
+    },
+    "nodeNames": {
+      "type": "array",
+      "value": "[variables('nodeNames')]"
+    },
+    "notes": {
+      "type": "array",
+      "metadata": {
+        "description": "What this deployment cannot do for you."
+      },
+      "value": [
+        "[format('Publish the records in dnsDelegation before expecting the UI to answer: TLS is issued by Let''s Encrypt against names under {0}.', variables('clusterZone'))]",
+        "[format('The seed node is {0}. It may create the Swarm only until {1}; after that every node enrols into an existing one.', variables('nodeNames')[0], variables('effectiveBootstrapBefore'))]",
+        "The cluster does not survive losing all of its nodes at once - a Swarm keeps its PKI root and its data only while at least one node stays up. Nothing can rebuild it afterwards.",
+        "This cluster is not connectable to the Super Protocol Marketplace: no OAuth client secret is shipped to a customer deployment. That is a documented limit of this release, not a fault.",
+        "Keep the clusterIdentityParameters output. Every later deployment of this cluster needs it."
+      ]
+    }
+  }
+}
