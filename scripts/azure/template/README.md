@@ -47,7 +47,7 @@ publishes a terminal `provider-config:descriptor-unsupported` record, so
 `:9180/api/v1/nodeHealth` reports the node `blocked` within seconds and
 `cluster.sh` stops waiting on it. It is still a failure. The rule stands.
 
-**The pin today is `519.0.0` (`build-519-release`)**, built from the commit that
+**The pin today is `520.0.0` (`build-520-release`)**, built from the commit that
 carries the guest half of this template. `517.0.0` and earlier cannot read what
 this template renders at all; `518.0.0` could read it but could not form a
 cluster, because the seed's gossip bootstrap list deadlocked its own swarm-db
@@ -59,6 +59,19 @@ the pin forward also checks that the newer build still contains the guest half
 The same rule covers every future change to anything under `src/rootfs/` that
 this template depends on: the config shape, the self-assembly gate, the seed
 rule, the health reasons. A template change alone can never deliver one.
+
+**A rebuild always changes the measurements, even with identical sources.** The
+build tag is stamped into the rootfs — `src/Dockerfile` writes
+`$SP_VM_IMAGE_VERSION` to `/etc/sp-release` inside the tree dm-verity covers —
+and it also appears in the measured kernel cmdline as `build=build-N-release`.
+So `build-519-release` and `build-520-release`, built from trees whose `src/` is
+byte-for-byte identical, produced the same OVMF and `vmlinuz` hashes and
+*different* rootfs hashes, cmdlines, launch digests and `mrEnclave` values.
+
+Two consequences. A release cannot be renamed or re-tagged into another; and
+because signing an `mrEnclave` is a manual step by the key holder, **which build
+is going to ship has to be settled before anything is signed** — a rebuild after
+signing spends that step twice.
 
 ## What it creates
 
@@ -277,7 +290,7 @@ az sig show --resource-group sp-vm-images --gallery-name sp_vm_images \
 and the template is then deployed with
 
 ```
-imageId=/CommunityGalleries/<public gallery name>/Images/sp-vm-release/Versions/519.0.0
+imageId=/CommunityGalleries/<public gallery name>/Images/sp-vm-release/Versions/520.0.0
 ```
 
 `main.bicep` routes a `/CommunityGalleries/...` or `/SharedGalleries/...` id into

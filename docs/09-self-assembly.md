@@ -1238,11 +1238,15 @@ from a commit that already contains it — `517.0.0` was built three hours befor
 that commit, and all three guests left `/sp` empty while the ARM deployment
 reported success. Two things follow, both now in place:
 
-- the template's `imageId` is pinned to `build-519-release`, the first build
-  that contains a guest half able to both read the descriptor and form a
-  cluster (`build-518-release` did the first and not the second — see D1's seed
-  exception), and `scripts/azure/template/README.md` states the ordering rule
-  for every future change under `src/rootfs/` the template depends on;
+- the template's `imageId` is pinned to `build-520-release`, whose guest half
+  can both read the descriptor and form a cluster (`build-518-release` did the
+  first and not the second — see D1's seed exception; `build-519-release` was
+  the same tree but its release tag pointed at `main`, so it was superseded and
+  deleted rather than shipped with a permanent provenance footnote), and
+  `scripts/azure/template/README.md` states the ordering rule for every future
+  change under `src/rootfs/` the template depends on, including that a rebuild
+  always changes the measurements because the build tag is stamped into the
+  measured rootfs;
 - **the failure is no longer silent.** `provider-config.sh` publishes to
   `/run/sp-health/` through `sp-health-publish`, so every way `/sp` can fail to
   be populated now reaches `:9180/api/v1/nodeHealth`: a descriptor shape the
