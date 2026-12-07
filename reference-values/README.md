@@ -137,6 +137,12 @@ signed CoRIM.
 Prerequisites: Docker with Buildx and the `security.insecure` entitlement,
 Python 3.10+, Go 1.22+, roughly 60 GB of free disk.
 
+The release tag `build-N-release` is created at the commit the image was built
+from, which is also the `sp_vm_commit` of `reference-values.json` - the two are
+the same commit by construction. `build-518-release` and the releases before it
+were tagged on `main` instead, whatever ref they were built from (SUP-1041);
+for those, `sp_vm_commit` is the commit to check out, not the tag.
+
 ```bash
 # 0. Tooling.
 git clone https://github.com/Super-Protocol/sp-vm && cd sp-vm

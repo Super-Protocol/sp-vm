@@ -7,11 +7,16 @@ on:
       - "reference-values/**"
       - ".github/actions/reference-values/**"
       - ".github/workflows/reference-values*.yml"
+      # build-sp-vm.yml must tag a release at the commit it built, because the
+      # re-publication here recovers sp_vm_commit from that tag;
+      # tests/test_release_tag.py asserts the whole chain (SUP-1041).
+      - ".github/workflows/build-sp-vm.yml"
   pull_request:
     paths:
       - "reference-values/**"
       - ".github/actions/reference-values/**"
       - ".github/workflows/reference-values*.yml"
+      - ".github/workflows/build-sp-vm.yml"
   workflow_dispatch:
 
 jobs:
@@ -32,7 +37,9 @@ jobs:
       - name: Install dependencies
         run: |
           set -eu
-          python3 -m pip install --quiet cryptography pyflakes
+          # pyyaml is a test-only dependency: tests/test_release_tag.py reads the
+          # workflows. requirements.txt stays the pinned production set.
+          python3 -m pip install --quiet cryptography pyflakes pyyaml
           python3 -m pip install --quiet -r requirements.txt
 
       - name: pyflakes

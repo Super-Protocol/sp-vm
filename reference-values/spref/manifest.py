@@ -11,6 +11,7 @@ import os
 from . import MANIFEST_SCHEMA, VERSION
 from . import artifacts as artifacts_mod
 from . import evidence as evidence_mod
+from . import provenance as provenance_mod
 from . import snp as snp_mod
 
 CMDLINE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cmdlines")
@@ -49,6 +50,15 @@ def load_cmdline_profiles(cmdline_dir=None):
 
 def build(build_id, artifact_dir, evidence_dir=None, cmdline_dir=None, sev_snp_measure=None,
           verify_digests=True, sp_vm_commit=None):
+    if sp_vm_commit:
+        # The only field here that is not computed from the artifacts, and the
+        # one a customer checks out. An abbreviation would be recorded as the
+        # provenance of the release in place of the full commit (SUP-1041).
+        try:
+            sp_vm_commit = provenance_mod.parse_commit(sp_vm_commit, "sp_vm_commit")
+        except provenance_mod.ProvenanceError as exc:
+            raise ManifestError(str(exc)) from exc
+
     collected = artifacts_mod.collect(artifact_dir, verify_digests=verify_digests)
     vm_json, _ = artifacts_mod.load_vm_json(artifact_dir)
 

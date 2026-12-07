@@ -3,10 +3,13 @@
     python3 -m spref generate --build <build> --artifact-dir out --out-dir rv
     python3 -m spref sign     --in-dir rv --key reference-values.jwk
     python3 -m spref verify   --corim rv/sp-vm-<build>.corim.cbor --key <pub>.jwk
+    python3 -m spref check-provenance --commit <sha> --published <published>.json
 
 `generate` needs only the build output and is deterministic. `sign` is a
 separate step so it can run on the offline machine that holds the
 Reference-Values key. `verify` needs nothing but the published public key.
+`check-provenance` guards a re-publication: it refuses to overwrite the
+`sp_vm_commit` of an already published manifest with a different commit.
 """
 
 import argparse
@@ -23,6 +26,7 @@ from .cose import CoseError, public_key_from_jwk, verify_sign1
 from .evidence import EvidenceError
 from .keys import KeyConversionError, pem_to_jwk
 from .manifest import ManifestError, build as build_manifest
+from .provenance import ProvenanceError, check as check_provenance
 from .snp import SnpError
 from .util import write_canonical_json
 
@@ -134,6 +138,18 @@ def cmd_verify(args):
     return 0
 
 
+def cmd_check_provenance(args):
+    published = check_provenance(args.commit, args.published, build=args.build)
+    if published is None:
+        print(
+            f"{args.published} records no sp_vm_commit; nothing to compare "
+            f"{args.commit} against"
+        )
+    else:
+        print(f"provenance agrees with the published reference values: {published}")
+    return 0
+
+
 def cmd_jwk(args):
     with open(args.input, "rb") as handle:
         pem = handle.read()
@@ -162,7 +178,9 @@ def build_parser():
     generate.add_argument("--cmdline-dir", help="reference-values/cmdlines")
     generate.add_argument("--sev-snp-measure", help="path to the sev-snp-measure executable")
     generate.add_argument("--cocli", help="path to the cocli executable")
-    generate.add_argument("--sp-vm-commit", help="sp-vm commit the release was built from")
+    generate.add_argument(
+        "--sp-vm-commit", help="full 40-character sp-vm commit the release was built from"
+    )
     generate.add_argument("--signer-name", default=SIGNER_NAME)
     generate.add_argument("--not-before", help="RFC 3339; defaults to now")
     generate.add_argument("--not-after", help="RFC 3339; defaults to 10 years after --not-before")
@@ -190,6 +208,23 @@ def build_parser():
     verify.add_argument("--cocli", help="path to the cocli executable")
     verify.set_defaults(func=cmd_verify)
 
+    provenance = sub.add_parser(
+        "check-provenance",
+        help="refuse to re-publish reference values under a different sp_vm_commit",
+    )
+    provenance.add_argument(
+        "--commit",
+        required=True,
+        help="full 40-character commit this run would record as sp_vm_commit",
+    )
+    provenance.add_argument(
+        "--published",
+        required=True,
+        help="reference-values.json already published for this build",
+    )
+    provenance.add_argument("--build", help="build id, for the error message")
+    provenance.set_defaults(func=cmd_check_provenance)
+
     jwk = sub.add_parser("jwk", help="re-encode a PEM EC key as the JWK cocli uses")
     jwk.add_argument("--in", dest="input", required=True, help="PEM private or public key")
     jwk.add_argument("--out", help="write the JWK here instead of stdout")
@@ -205,7 +240,7 @@ def main(argv=None):
     try:
         return args.func(args)
     except (ArtifactError, CorimError, CoseError, EvidenceError, KeyConversionError, ManifestError,
-            SnpError) as exc:
+            ProvenanceError, SnpError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
