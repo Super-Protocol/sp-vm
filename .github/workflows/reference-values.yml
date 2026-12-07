@@ -8,6 +8,10 @@ name: Publish Reference Values (CoRIM)
 #
 # Reference-values/README.md documents the format, the signing key and the
 # procedure a customer follows to reproduce the values.
+#
+# sp_vm_commit is the one field that cannot be recomputed from the build
+# output, so this workflow recovers it from the release tag and then refuses to
+# publish if that disagrees with what the release already records (SUP-1041).
 
 on:
   workflow_dispatch:
@@ -23,6 +27,15 @@ on:
         required: true
         type: string
         description: "sp-vm build id, e.g. build-448-release"
+      sp-vm-commit:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Commit the image was built from, as a full 40-character sha. Leave
+          empty to take it from the release tag; set it for a release whose tag
+          predates SUP-1041 and therefore points at main instead of the built
+          commit.
       attach-to-release:
         required: false
         type: boolean
@@ -41,16 +54,70 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Resolve the commit of the release tag
+        env:
+          SP_VM_COMMIT_INPUT: ${{ inputs.sp-vm-commit }}
         run: |
           set -eu
           # The job runs on the current default branch so that the generator is
           # the newest one, but the manifest must record the commit the release
           # was actually built from, not this run's HEAD.
+          if [[ -n "${SP_VM_COMMIT_INPUT}" ]]; then
+              # A full commit id or nothing. An abbreviation would be published
+              # as the provenance of the release in place of the 40-character
+              # commit the build recorded, which is a change to sp_vm_commit
+              # rather than a confirmation of it (SUP-1041 review).
+              if [[ ! "${SP_VM_COMMIT_INPUT}" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "::error::sp-vm-commit must be a full 40-character lower-case" \
+                       "commit id, got '${SP_VM_COMMIT_INPUT}'"
+                  exit 1
+              fi
+              echo "Recording the commit given on dispatch: ${SP_VM_COMMIT_INPUT}"
+              echo "SP_VM_COMMIT=${SP_VM_COMMIT_INPUT}" >> "$GITHUB_ENV"
+              exit 0
+          fi
           git fetch --no-tags --depth 1 origin \
               "refs/tags/${SP_VM_BUILD}:refs/tags/${SP_VM_BUILD}"
           COMMIT="$(git rev-parse "refs/tags/${SP_VM_BUILD}^{commit}")"
           echo "Release ${SP_VM_BUILD} was built from ${COMMIT}"
           echo "SP_VM_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
+
+      - name: Download the reference values already published for this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # What the release already records is the value the build itself
+          # computed from github.sha, which is right by construction. It is the
+          # only thing that can tell us whether the commit resolved above is
+          # the truth or an artefact of a tag created on the wrong branch.
+          mkdir -p published
+          REL_FILE="$(mktemp)"
+          trap 'rm -f "$REL_FILE"' EXIT
+          curl -sfL \
+              -H "Authorization: token ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${SP_VM_BUILD}" \
+              -o "$REL_FILE"
+          ASSET_ID="$(python3 -c "
+          import json, sys
+          with open(sys.argv[1]) as f:
+              data = json.load(f)
+          for a in data.get('assets', []):
+              if a.get('name') == 'reference-values.json':
+                  print(a['id'])
+                  break
+          " "$REL_FILE")"
+          if [[ -z "$ASSET_ID" ]]; then
+              echo "Release ${SP_VM_BUILD} has no reference-values.json yet;" \
+                   "there is no published provenance to contradict"
+              exit 0
+          fi
+          curl -sfL \
+              -H "Authorization: token ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o published/reference-values.json \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+          echo "PUBLISHED_MANIFEST=published/reference-values.json" >> "$GITHUB_ENV"
 
       - name: Download the release artifacts from Storj
         run: |
@@ -77,6 +144,21 @@ jobs:
           signing-jwk: ${{ secrets.REFERENCE_VALUES_SIGNING_JWK }}
           public-jwk-path: reference-values/keys/sp-vm-reference-values.pub.jwk
           sp-vm-commit: ${{ env.SP_VM_COMMIT }}
+
+      - name: Refuse to publish under a different commit
+        # Runs after the generator because that is what installs the Python
+        # tooling, and before anything leaves the runner: the manifest written
+        # above is local, the next two steps are what would overwrite the
+        # provenance of the release.
+        if: ${{ env.PUBLISHED_MANIFEST != '' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/reference-values
+        run: |
+          set -eu
+          python3 -m spref check-provenance \
+              --commit "${SP_VM_COMMIT}" \
+              --published "${PUBLISHED_MANIFEST}" \
+              --build "${SP_VM_BUILD}"
 
       - name: Upload the Reference Values as a workflow artifact
         uses: actions/upload-artifact@v4
