@@ -268,6 +268,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.SP_VM_IMAGE_VERSION }}
+          # SUP-1041: this workflow is dispatched against whatever ref is being
+          # built, and usually that is a feature branch. Without an explicit
+          # target the GitHub API creates the tag on the default branch, so
+          # `git checkout build-N-release` gave a tree the image was never
+          # built from - and the re-publication in reference-values.yml, which
+          # recovers sp_vm_commit from the tag, would have recorded that wrong
+          # commit as the provenance of the release.
+          target_commitish: ${{ github.sha }}
           name: ${{ env.SP_VM_IMAGE_VERSION }}
           draft: false
           prerelease: true
