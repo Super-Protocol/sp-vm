@@ -20,6 +20,33 @@ The design is `docs/09-self-assembly.md`. Read D1 (the config surface), D3 (the
 seed rule and why a redeploy has to be idempotent) and D7 (why the config goes
 inline in `userData`) before changing anything here.
 
+## The image comes first — read this before changing anything under `src/`
+
+**The guest half of this template is baked into the image, not read at deploy
+time.** `src/rootfs/files/configs/usr/local/bin/provider-config.sh` is what
+reads the `userData` descriptor, and it ships inside the sp-vm image. So the
+order is always:
+
+1. land the guest-side change under `src/`;
+2. build an sp-vm release from a commit that contains it;
+3. only then point this template's `imageId` at that build.
+
+Getting that backwards is not a soft failure. SUP-984's first paid QA run
+pinned `517.0.0`, built three hours *before* the commit that taught
+`provider-config.sh` the inline descriptor: all three guests ran the older
+script, found no `.provider_config.url`, left `/sp` empty, and sat in
+`pki-vm-mode` retry for 46 minutes. The deployment itself reported success
+throughout.
+
+That failure is now **visible** rather than silent — `provider-config.sh`
+publishes a terminal `provider-config:descriptor-unsupported` record, so
+`:9180/api/v1/nodeHealth` reports the node `blocked` within seconds and
+`cluster.sh` stops waiting on it. It is still a failure. The rule stands.
+
+The same rule covers every future change to anything under `src/rootfs/` that
+this template depends on: the config shape, the self-assembly gate, the seed
+rule, the health reasons. A template change alone can never deliver one.
+
 ## What it creates
 
 One resource group holds everything:
@@ -148,6 +175,17 @@ The `clusterIdentityParameters` output is exactly that set, ready to paste.
 A deployment that says `existing` and leaves any of them out **fails the
 parameter check** — before a single resource is touched — rather than minting new
 values. `az deployment group what-if` reports the same refusal.
+
+**`what-if` against a live cluster is noisier than the redeploy is.** A correct
+redeploy changes nothing — verified on a real cluster: identical `userData`
+digests, identical identity tags, identical VM instance ids, unchanged public
+addresses. But `what-if` will still list around ten `Modify` entries for it.
+Every one is either marked `NoEffect` or a `Delete` of a server-side default
+this template does not set (`kind: Regular`, `ddosSettings`, `sku.tier`,
+`privateEndpointVNetPolicies`, `auxiliaryMode`, `toBeDetached`). That is ARM
+what-if comparing a template that omits a property against a resource where
+Azure filled it in; it is not a pending change to your cluster. Read the
+`NoEffect` markers before worrying about the count.
 
 `networkId` and `globalId` are derived from the resource group and the cluster
 name rather than from `newGuid()`, so even a deployment that wrongly re-selects

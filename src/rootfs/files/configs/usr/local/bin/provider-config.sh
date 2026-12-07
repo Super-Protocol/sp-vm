@@ -37,6 +37,42 @@ AZURE_CHASSIS_ASSET_TAG="7783-7084-3265-9085-8269-3286-77"
 GCP_METADATA_URL="http://${IMDS_HOST}/computeMetadata/v1/instance/attributes"
 GCP_META_HEADER="Metadata-Flavor: Google"
 
+# A release guest has no SSH, and on an Azure confidential VM the serial console
+# is empty - boot diagnostics returns only the UEFI screen clear. QA found
+# (SUP-984) that a node whose /sp never gets populated therefore reports nothing
+# but `node-serving:no-local-evidence` for the whole 1800s budget: the single
+# failure this script exists to explain is the one nobody outside can see.
+# :9180/api/v1/nodeHealth aggregates /run/sp-health/*.json, so publish there.
+#
+# `gate` is true while this unit still has work to do, which is what makes a
+# terminal failure roll up to `blocked` - a state cluster.sh stops waiting on
+# (SUP-376) instead of timing out. It is false once /sp is populated: this is a
+# oneshot with RemainAfterExit, so it never publishes again, and a GATE record
+# that stops being refreshed is read as stale, which would turn a healthy node
+# `degraded` after ttl_sec. Nothing is left to gate on once the work is done.
+#
+# reason and reason_class are publisher-authored literals - the COMPOSED, never
+# CAPTURED rule of sp-health-publish. No URL, path or descriptor goes in them:
+# :9180 is unauthenticated and world-open.
+SP_HEALTH_PUBLISH_CMD="${SP_HEALTH_PUBLISH:-/usr/local/bin/sp-health-publish}"
+HEALTH_UNIT="provider-config.service"
+# Three times the unit's RestartSec, so a record stays fresh across one retry.
+HEALTH_TTL_SEC=180
+
+# publish_health <attempting|ok|failed> <terminal> <gate> <reason-class> <reason>
+publish_health() {
+    [[ -x "$SP_HEALTH_PUBLISH_CMD" ]] || return 0
+    "$SP_HEALTH_PUBLISH_CMD" \
+        --unit "$HEALTH_UNIT" \
+        --state "$1" \
+        --terminal "$2" \
+        --gate "$3" \
+        --reason-class "$4" \
+        --reason "$5" \
+        --ttl-sec "$HEALTH_TTL_SEC" \
+        || log_err "could not publish health state for ${HEALTH_UNIT}"
+}
+
 STAGE_DIR=""
 cleanup() {
     if [[ -n "$STAGE_DIR" ]] && [[ -d "$STAGE_DIR" ]]; then
@@ -90,6 +126,8 @@ do_azure() {
     if [[ -z "$user_data" ]]; then
         log_err "Azure userData is empty — no provider_config was supplied when the VM was created."
         log_err "Recreate the VM with scripts/azure/run_custom_conf_vm.sh, or redeploy the ARM template."
+        publish_health failed true true userdata-empty \
+            "this VM was created with no provider_config in userData, so it has no swarm configuration to boot from"
         exit 1
     fi
 
@@ -112,6 +150,13 @@ do_azure() {
         log_err "Expected either {\"provider_config\":{\"url\",\"sha256\"}} (an archive in a"
         log_err "storage account) or {\"provider_config\":{\"inline\":{\"<path>\":\"<base64>\"}}}"
         log_err "(the files themselves)."
+        log_err "If the descriptor is the inline shape, this image predates it: the script that"
+        log_err "reads it is baked into the image, so the template has to pin a newer one."
+        # Terminal: the image is signed and immutable, so no restart will teach
+        # it a descriptor shape it was not built with. This is the exact failure
+        # SUP-984's first paid QA run spent 46 minutes not being able to see.
+        publish_health failed true true descriptor-unsupported \
+            "userData carries a provider_config descriptor shape this image cannot read; pin an image that supports it"
         exit 1
     fi
 
@@ -127,6 +172,8 @@ stage_inline() {
     count="$(printf '%s' "$descriptor" | jq -r '.provider_config.inline | length')"
     if [[ "$count" -eq 0 ]]; then
         log_err "The inline provider_config descriptor is empty — this node would boot blank."
+        publish_health failed true true inline-empty \
+            "the inline provider_config descriptor in userData holds no files, so this node has no swarm configuration"
         exit 1
     fi
     log "Installing ${count} inline provider_config file(s) from userData"
@@ -135,10 +182,18 @@ stage_inline() {
         # A path out of /sp would let whoever writes userData overwrite the
         # rootfs. Nothing legitimate needs one, so reject rather than sanitise.
         case "/${path}/" in
-            "//"|*/../*) log_err "Refusing inline provider_config path '${path}': it must be a non-empty path relative to ${SP_DIR}, with no '..' component."; exit 1 ;;
+            "//"|*/../*)
+                log_err "Refusing inline provider_config path '${path}': it must be a non-empty path relative to ${SP_DIR}, with no '..' component."
+                publish_health failed true true inline-path-rejected \
+                    "an inline provider_config path would have been written outside the config directory"
+                exit 1 ;;
         esac
         case "$path" in
-            /*) log_err "Refusing inline provider_config path '${path}': it must be relative to ${SP_DIR}, not absolute."; exit 1 ;;
+            /*)
+                log_err "Refusing inline provider_config path '${path}': it must be relative to ${SP_DIR}, not absolute."
+                publish_health failed true true inline-path-rejected \
+                    "an inline provider_config path was absolute, not relative to the config directory"
+                exit 1 ;;
         esac
 
         target="${STAGE_DIR}/unpacked/${path}"
@@ -146,6 +201,8 @@ stage_inline() {
         content="$(printf '%s' "$descriptor" | jq -r --arg p "$path" '.provider_config.inline[$p]')"
         if ! printf '%s' "$content" | base64 -d >"$target" 2>/dev/null; then
             log_err "Inline provider_config file '${path}' is not valid base64 — refusing to write a truncated config."
+            publish_health failed true true inline-undecodable \
+                "an inline provider_config file in userData is not valid base64; writing it would truncate the configuration"
             exit 1
         fi
         log "  ${path} ($(wc -c <"$target") bytes)"
@@ -160,6 +217,8 @@ stage_archive() {
     sha256="$(printf '%s' "$descriptor" | jq -r '.provider_config.sha256 // empty' 2>/dev/null || true)"
     if [[ -z "$url" ]] || [[ -z "$sha256" ]]; then
         log_err "Azure userData does not carry a provider_config descriptor (expected .provider_config.url and .sha256)."
+        publish_health failed true true descriptor-unsupported \
+            "the provider_config archive descriptor in userData is missing its url or its digest"
         exit 1
     fi
 
@@ -179,11 +238,16 @@ stage_archive() {
                 log_err "This node booted blank and cannot rejoin the swarm. Re-upload the archive with"
                 log_err "  scripts/azure/run_custom_conf_vm.sh --vm <name> --refresh-provider-config"
                 log_err "or replace the node. Retrying will not help."
+                publish_health failed true true archive-gone \
+                    "the provider_config archive this node re-downloads on every boot is gone; it booted blank and cannot rejoin"
                 ;;
             *)
                 log_err "Failed to download the provider_config archive (HTTP ${http_code:-none})."
                 log_err "If this is transient the next retry succeeds; if it is 404/403 the archive"
                 log_err "expired and the node must be re-armed with --refresh-provider-config."
+                # Not terminal: the next restart may well succeed.
+                publish_health failed false true archive-unreachable \
+                    "the provider_config archive could not be downloaded; the next retry may succeed"
                 ;;
         esac
         exit 1
@@ -192,6 +256,8 @@ stage_archive() {
     if ! printf '%s  %s\n' "$sha256" "${STAGE_DIR}/payload.tar.gz" \
         | sha256sum --check --strict --status; then
         log_err "provider_config archive failed the sha256 check — refusing to unpack it."
+        publish_health failed true true archive-corrupt \
+            "the provider_config archive does not match the digest in userData and was refused"
         exit 1
     fi
 
@@ -213,6 +279,8 @@ install_staged() {
     fi
 
     log "Provider config ready. Contents: $(ls "$SP_DIR" 2>/dev/null | head -10 | tr '\n' ' ')"
+    publish_health ok false false ready \
+        "the provider_config is in place and every service that reads it can start"
 }
 
 do_gcp() {
@@ -227,6 +295,8 @@ do_gcp() {
 
     if [[ -z "$ACCESS_KEY" || -z "$SECRET_KEY" || -z "$BUCKET" ]]; then
         log "S3 credentials not found in GCP metadata — /sp will remain empty."
+        publish_health failed false true gcp-credentials-missing \
+            "the instance metadata of this VM carries no provider_config storage credentials"
         exit 1
     fi
 
@@ -261,6 +331,8 @@ do_gcp() {
         -o logfile=/var/log/s3fs-provider-config.log
 
     log "Mounted OK. Contents: $(ls "$SP_DIR" 2>/dev/null | head -10 | tr '\n' ' ')"
+    publish_health ok false false ready \
+        "the provider_config is mounted and every service that reads it can start"
 }
 
 do_start() {
@@ -268,8 +340,16 @@ do_start() {
 
     if [[ -d "$SP_DIR" ]] && [[ -n "$(ls -A "$SP_DIR" 2>/dev/null)" ]]; then
         log "${SP_DIR} already exists and is not empty, nothing to do"
+        publish_health ok false false ready \
+            "the provider_config was already in place and every service that reads it can start"
         exit 0
     fi
+
+    # Published before the work, not after it: everything below can hang on a
+    # metadata service or a download, and a gate record that says "attempting"
+    # is what makes the node report `booting` rather than looking finished.
+    publish_health attempting false true pending \
+        "reading the provider_config this VM was created with"
 
     cloud="$(detect_cloud)"
     case "$cloud" in
@@ -277,6 +357,8 @@ do_start() {
         gcp)   log "Detected GCP";   do_gcp ;;
         *)
             log_err "No provider_config disk and no supported metadata service — ${SP_DIR} will remain empty."
+            publish_health failed true true no-platform \
+                "this VM has no provider_config disk and no metadata service this image supports"
             exit 1
             ;;
     esac

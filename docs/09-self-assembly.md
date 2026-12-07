@@ -1202,6 +1202,30 @@ can populate `/sp` in a way the other does not, and a path that would escape
 be able to write the rootfs. The one-click template sends exactly one file,
 `swarm/config.yaml`, about 1 KB against Azure's 64 KB cap.
 
+**The descriptor shape is an image property, not a template property.** This is
+the one consequence of D7 that the record did not state, and SUP-984's first
+paid QA run paid for it. `provider-config.sh` ships inside the image, so a
+template that renders the inline shape is only correct against an image built
+from a commit that already contains it — `517.0.0` was built three hours before
+that commit, and all three guests left `/sp` empty while the ARM deployment
+reported success. Two things follow, both now in place:
+
+- the template's `imageId` has to be pinned to a build that contains the guest
+  half, and `scripts/azure/template/README.md` states the ordering rule for
+  every future change under `src/rootfs/` the template depends on;
+- **the failure is no longer silent.** `provider-config.sh` publishes to
+  `/run/sp-health/` through `sp-health-publish`, so every way `/sp` can fail to
+  be populated now reaches `:9180/api/v1/nodeHealth`: a descriptor shape the
+  image cannot read, an absent descriptor, a vanished or corrupt archive, an
+  undecodable inline file and a rejected path are `terminal` gate failures, so
+  the node rolls up to `blocked` and `cluster.sh` stops waiting on it (SUP-376)
+  instead of spending its whole budget; a failed download is non-terminal, so
+  it reads as `degraded` and the retry is allowed to win. This mattered because
+  a `-release` guest has no SSH and, on an Azure confidential VM, an empty
+  serial console — boot diagnostics returns only the UEFI screen clear — so the
+  console that the rest of the boot path treats as its last diagnostic channel
+  does not exist on this one.
+
 ---
 
 ## Breakdown into stage-2 sub-issues

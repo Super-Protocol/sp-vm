@@ -62,7 +62,13 @@ param availabilityZones array = [
 @description('State disk size in GB. 300 GB of Premium SSD is a P20, which is the tier swarm-images-load was measured on: 149 s (TDX) and 184 s (SEV-SNP) against its 840 s cap. A 100 GB disk is a P10 — a quarter of the IOPS — and nobody has measured the import there, so the floor is 300 and not lower.')
 param stateDiskSizeGb int = 300
 
-@description('sp-vm image to boot. A full Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id. The pin must be a release build whose mrEnclave values are already in the trusted registry.')
+// The pin is a hard dependency, not a default to bump casually: the script that
+// reads the descriptor rendered in nodes.bicep is baked INTO this image
+// (src/rootfs/.../provider-config.sh), so an image built before that script
+// learned the inline shape boots, finds nothing it can read, and leaves /sp
+// empty - see "The image comes first" in README.md, which this cost a paid QA
+// run to learn.
+@description('sp-vm image to boot. A full Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id. Must be a release build that supports the inline provider_config descriptor, and whose mrEnclave values are in the trusted registry.')
 param imageId string = '/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/517.0.0'
 
 @description('Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — "develop" is republished in place.')
