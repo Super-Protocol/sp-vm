@@ -69,7 +69,7 @@ param stateDiskSizeGb int = 300
 // empty - see "The image comes first" in README.md, which this cost a paid QA
 // run to learn.
 @description('sp-vm image to boot. A full Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id. Must be a release build that supports the inline provider_config descriptor, and whose mrEnclave values are in the trusted registry.')
-param imageId string = '/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/517.0.0'
+param imageId string = '/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/518.0.0'
 
 @description('Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — "develop" is republished in place.')
 param servicesVersion string = 'v0.0.86'

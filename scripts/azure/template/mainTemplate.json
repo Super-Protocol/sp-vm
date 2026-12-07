@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "7324209603565663284"
+      "templateHash": "3372610065237152018"
     }
   },
   "parameters": {
@@ -72,7 +72,7 @@
     },
     "imageId": {
       "type": "string",
-      "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/517.0.0",
+      "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/518.0.0",
       "metadata": {
         "description": "sp-vm image to boot. A full Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id. Must be a release build that supports the inline provider_config descriptor, and whose mrEnclave values are in the trusted registry."
       }

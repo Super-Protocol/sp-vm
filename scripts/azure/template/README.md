@@ -43,6 +43,11 @@ publishes a terminal `provider-config:descriptor-unsupported` record, so
 `:9180/api/v1/nodeHealth` reports the node `blocked` within seconds and
 `cluster.sh` stops waiting on it. It is still a failure. The rule stands.
 
+**The pin today is `518.0.0` (`build-518-release`)**, built from the commit that
+carries the guest half of this template. `517.0.0` and earlier cannot read what
+this template renders. Whoever moves the pin forward also checks that the newer
+build still contains it — which, once it is on `main`, every later build does.
+
 The same rule covers every future change to anything under `src/rootfs/` that
 this template depends on: the config shape, the self-assembly gate, the seed
 rule, the health reasons. A template change alone can never deliver one.
@@ -264,7 +269,7 @@ az sig show --resource-group sp-vm-images --gallery-name sp_vm_images \
 and the template is then deployed with
 
 ```
-imageId=/CommunityGalleries/<public gallery name>/Images/sp-vm-release/Versions/517.0.0
+imageId=/CommunityGalleries/<public gallery name>/Images/sp-vm-release/Versions/518.0.0
 ```
 
 `main.bicep` routes a `/CommunityGalleries/...` or `/SharedGalleries/...` id into

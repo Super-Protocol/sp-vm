@@ -514,6 +514,49 @@ class AzureTemplateTestCase(unittest.TestCase):
 
     # -- the committed JSON against its source ---------------------------
 
+    def test_the_form_and_the_template_pin_the_same_versions(self):
+        """The portal form carries its own copy of every default it offers, so a
+        pin bumped in one file and not the other ships a button that deploys
+        something the template was never checked against. That is the shape of
+        the mistake SUP-984's first paid QA run was: a pin out of step with what
+        it had to match."""
+        parameters = self.main_template["parameters"]
+        elements = {
+            element["name"]: element
+            for step in self.create_ui["parameters"]["steps"]
+            for element in step["elements"]
+        }
+        for name in ("imageId", "servicesVersion"):
+            with self.subTest(parameter=name):
+                self.assertEqual(
+                    elements[name]["defaultValue"],
+                    parameters[name]["defaultValue"],
+                    f"the form's {name} default is not the template's",
+                )
+        self.assertEqual(
+            int(elements["stateDiskSizeGb"]["defaultValue"]),
+            parameters["stateDiskSizeGb"]["defaultValue"],
+        )
+
+    def test_the_pinned_image_is_named_in_the_template_docs(self):
+        """The guest half of this template is baked into the image, so the pin is
+        a dependency a reader has to be able to check. A README that names a
+        different build than the template ships is how the pin goes stale
+        unnoticed."""
+        image_id = self.main_template["parameters"]["imageId"]["defaultValue"]
+        version = image_id.rsplit("/", 1)[-1]
+        readme = (TEMPLATE_DIR / "README.md").read_text()
+        self.assertIn(
+            version,
+            readme,
+            f"scripts/azure/template/README.md does not name the pinned version {version}",
+        )
+        self.assertIn(
+            "The image comes first",
+            readme,
+            "the README must keep the ordering rule the first paid QA run paid for",
+        )
+
     def test_the_committed_json_matches_the_bicep_sources(self):
         """Not a byte-for-byte check - that is `./build.sh --check`, which needs
         the Bicep compiler. This catches the common half of the same mistake:
