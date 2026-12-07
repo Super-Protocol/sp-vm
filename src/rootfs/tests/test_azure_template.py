@@ -281,7 +281,7 @@ class AzureTemplateTestCase(unittest.TestCase):
 
                 self.assertEqual(helper.read_ca_discovery(config["pki_authority"]), "peers")
                 self.assertEqual(
-                    helper.build_swarm_db_join_addresses(config),
+                    helper.build_swarm_db_join_addresses(config, helper.VM_MODE_NORMAL),
                     [f"{address}:{GOSSIP_PORT}" for address in others],
                 )
                 self.assertEqual(
@@ -296,6 +296,38 @@ class AzureTemplateTestCase(unittest.TestCase):
                     "caBundle",
                     sync_client,
                     "a discovered root is verified by its networkID extension, not by a pinned bundle (D2)",
+                )
+
+    def test_the_seed_this_template_declares_bootstraps_against_nothing(self):
+        """SUP-984: the config the template writes for its seed, run through the
+        real helper in the mode that seed boots in.
+
+        This is the end-to-end form of the deadlock QA found. `seed: true` on
+        index 0 means that node resolves `init` on a fresh deployment, and
+        swarm-db treats a failed initial join as fatal - so if the derivation
+        handed it the other two peers, the one node able to serve a CA would
+        exit and restart every 5s while the two that need that CA wait for it.
+        An empty list is what makes the cluster able to form at all.
+        """
+        parameters, configs = self.render_node_configs()
+        addresses = parameters["nodeAddresses"]
+
+        for index, (_, config) in enumerate(configs):
+            is_seed = config["swarm_db"]["seed"]
+            self.assertEqual(is_seed, index == 0)
+            with self.subTest(node=index, seed=is_seed):
+                if is_seed:
+                    self.assertEqual(
+                        helper.build_swarm_db_join_addresses(config, helper.VM_MODE_INIT),
+                        [],
+                        "the seed must bootstrap against nothing on its first boot",
+                    )
+                # Every node, the seed included, rejoins its peers once the
+                # swarm exists - which is what makes the seed's reboot safe.
+                others = [a for position, a in enumerate(addresses) if position != index]
+                self.assertEqual(
+                    helper.build_swarm_db_join_addresses(config, helper.VM_MODE_NORMAL),
+                    [f"{address}:{GOSSIP_PORT}" for address in others],
                 )
 
     # -- the template's own shape ----------------------------------------

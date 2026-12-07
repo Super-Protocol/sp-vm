@@ -191,6 +191,34 @@ deployment an empty bootstrap list, so each one formed a single-node swarm while
 its PKI chain assembled normally (SUP-988) — the shape §"Why a fork is
 unrecoverable here" says nothing heals.
 
+**And the seed is the exception to that list (SUP-984).** `peers` minus self is
+right for a node enrolling into a swarm and deadlocks the one creating it.
+swarm-db treats a failed *initial* join as fatal — a non-empty
+`memberlist.join_addresses` whose join fails returns an error and the process
+exits (`swarm-db cluster/cluster.go:336-342`). On a deployment that does not
+exist yet, nothing is listening on any peer and nothing can be: a worker cannot
+start swarm-db until it has the seed's CA, and the seed is what serves it. So
+the seed's swarm-db exited and systemd restarted it every 5 s;
+`swarm-services.service` (`Requires=swarm-db.service`) went with it, the PKI
+authority never stayed up, and `:9443` and `:7946` never opened. The one node
+able to break the tie was the one blocked on the others, and from outside all
+three looked merely slow until the 1800 s budget ran out. The legacy bootstrap
+path never hit it because it renders `join_addresses: []`, which swarm-db logs
+as "Starting as first node in cluster".
+
+So the bootstrap list is a function of the vm-mode as well as the gate:
+`init` renders `[]`, `normal` renders `peers` minus self.
+`generate-swarm-db-config.sh` passes the word `pki-vm-mode.service` already
+wrote; the renderer reads it rather than recomputing it, because
+`detect_swarm_pki_state` probes peers and persists the quiet-window timestamp
+and a second call could disagree with the verdict the boot is already acting
+on. An unreadable word renders nothing and stops swarm-db: neither default is
+safe — `[]` on a worker is SUP-988, `peers` on a seed is this deadlock.
+
+This costs nothing on the seed's own reboot. By then its peers serve a CA, so
+condition 3 of the seed rule fails, it resolves `normal`, and it rejoins the
+swarm it created — which is the behaviour D3 describes.
+
 ### Why this shape
 
 - **The gate is one key, and it is the only thing that can divert the
