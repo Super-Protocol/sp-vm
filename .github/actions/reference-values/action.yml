@@ -53,32 +53,42 @@ runs:
 
     - name: Install the reference-values tooling
       shell: bash
+      # Every input this action is given reaches the shell through env: and
+      # never through ${{ }} interpolation, so a value that happens to contain
+      # shell syntax is data rather than code (SUP-1041 review).
+      env:
+        COCLI_VERSION: ${{ inputs.cocli-version }}
       run: |
         set -eu
         python3 -m pip install --quiet --user --no-warn-script-location \
-            -r "${{ github.workspace }}/reference-values/requirements.txt"
+            -r "${GITHUB_WORKSPACE}/reference-values/requirements.txt"
         echo "$(python3 -c 'import site; print(site.USER_BASE)')/bin" >> "$GITHUB_PATH"
-        go install "github.com/veraison/corim/cocli@${{ inputs.cocli-version }}"
+        go install "github.com/veraison/corim/cocli@${COCLI_VERSION}"
         echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
     - name: Generate the Reference Values and the unsigned CoRIM
       shell: bash
       env:
         PYTHONPATH: ${{ github.workspace }}/reference-values
+        SP_VM_BUILD: ${{ inputs.build }}
+        ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+        OUT_DIR: ${{ inputs.out-dir }}
+        SP_VM_COMMIT: ${{ inputs.sp-vm-commit }}
       run: |
         set -eu
         python3 -m spref generate \
-            --build "${{ inputs.build }}" \
-            --artifact-dir "${{ inputs.artifact-dir }}" \
-            --evidence-dir "${{ github.workspace }}/reference-values/evidence" \
-            --out-dir "${{ inputs.out-dir }}" \
-            --sp-vm-commit "${{ inputs.sp-vm-commit }}"
+            --build "${SP_VM_BUILD}" \
+            --artifact-dir "${ARTIFACT_DIR}" \
+            --evidence-dir "${GITHUB_WORKSPACE}/reference-values/evidence" \
+            --out-dir "${OUT_DIR}" \
+            --sp-vm-commit "${SP_VM_COMMIT}"
 
     - name: Sign the CoRIM with the Reference-Values key
       shell: bash
       env:
         PYTHONPATH: ${{ github.workspace }}/reference-values
         SIGNING_JWK: ${{ inputs.signing-jwk }}
+        OUT_DIR: ${{ inputs.out-dir }}
       run: |
         set -eu
         if [[ -z "${SIGNING_JWK}" ]]; then
@@ -88,18 +98,21 @@ runs:
         KEY_FILE="$(mktemp)"
         trap 'rm -f "$KEY_FILE"' EXIT
         printf '%s' "${SIGNING_JWK}" > "$KEY_FILE"
-        python3 -m spref sign --in-dir "${{ inputs.out-dir }}" --key "$KEY_FILE"
+        python3 -m spref sign --in-dir "${OUT_DIR}" --key "$KEY_FILE"
 
     - name: Verify the signature with the published public key
       shell: bash
       env:
         PYTHONPATH: ${{ github.workspace }}/reference-values
         SIGNING_JWK: ${{ inputs.signing-jwk }}
+        SP_VM_BUILD: ${{ inputs.build }}
+        OUT_DIR: ${{ inputs.out-dir }}
+        PUBLIC_JWK_PATH: ${{ inputs.public-jwk-path }}
       run: |
         set -eu
-        SIGNED="${{ inputs.out-dir }}/sp-vm-${{ inputs.build }}.corim.cbor"
-        UNSIGNED="${{ inputs.out-dir }}/sp-vm-${{ inputs.build }}.corim-unsigned.cbor"
-        PUBLIC="${{ github.workspace }}/${{ inputs.public-jwk-path }}"
+        SIGNED="${OUT_DIR}/sp-vm-${SP_VM_BUILD}.corim.cbor"
+        UNSIGNED="${OUT_DIR}/sp-vm-${SP_VM_BUILD}.corim-unsigned.cbor"
+        PUBLIC="${GITHUB_WORKSPACE}/${PUBLIC_JWK_PATH}"
 
         if [[ -z "${SIGNING_JWK}" ]]; then
             echo "no signing key was used; nothing to verify"
@@ -113,12 +126,15 @@ runs:
 
     - name: Summarise the published values
       shell: bash
+      env:
+        SP_VM_BUILD: ${{ inputs.build }}
+        OUT_DIR: ${{ inputs.out-dir }}
       run: |
         set -eu
         {
-          echo "### Reference Values for ${{ inputs.build }}"
+          echo "### Reference Values for ${SP_VM_BUILD}"
           echo
           echo '```json'
-          cat "${{ inputs.out-dir }}/reference-values.json"
+          cat "${OUT_DIR}/reference-values.json"
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"

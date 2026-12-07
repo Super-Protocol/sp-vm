@@ -178,7 +178,9 @@ def build_parser():
     generate.add_argument("--cmdline-dir", help="reference-values/cmdlines")
     generate.add_argument("--sev-snp-measure", help="path to the sev-snp-measure executable")
     generate.add_argument("--cocli", help="path to the cocli executable")
-    generate.add_argument("--sp-vm-commit", help="sp-vm commit the release was built from")
+    generate.add_argument(
+        "--sp-vm-commit", help="full 40-character sp-vm commit the release was built from"
+    )
     generate.add_argument("--signer-name", default=SIGNER_NAME)
     generate.add_argument("--not-before", help="RFC 3339; defaults to now")
     generate.add_argument("--not-after", help="RFC 3339; defaults to 10 years after --not-before")
@@ -211,7 +213,9 @@ def build_parser():
         help="refuse to re-publish reference values under a different sp_vm_commit",
     )
     provenance.add_argument(
-        "--commit", required=True, help="commit this run would record as sp_vm_commit"
+        "--commit",
+        required=True,
+        help="full 40-character commit this run would record as sp_vm_commit",
     )
     provenance.add_argument(
         "--published",

@@ -32,9 +32,10 @@ on:
         type: string
         default: ""
         description: >-
-          Commit the image was built from. Leave empty to take it from the
-          release tag; set it for a release whose tag predates SUP-1041 and
-          therefore points at main instead of the built commit.
+          Commit the image was built from, as a full 40-character sha. Leave
+          empty to take it from the release tag; set it for a release whose tag
+          predates SUP-1041 and therefore points at main instead of the built
+          commit.
       attach-to-release:
         required: false
         type: boolean
@@ -61,6 +62,15 @@ jobs:
           # the newest one, but the manifest must record the commit the release
           # was actually built from, not this run's HEAD.
           if [[ -n "${SP_VM_COMMIT_INPUT}" ]]; then
+              # A full commit id or nothing. An abbreviation would be published
+              # as the provenance of the release in place of the 40-character
+              # commit the build recorded, which is a change to sp_vm_commit
+              # rather than a confirmation of it (SUP-1041 review).
+              if [[ ! "${SP_VM_COMMIT_INPUT}" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "::error::sp-vm-commit must be a full 40-character lower-case" \
+                       "commit id, got '${SP_VM_COMMIT_INPUT}'"
+                  exit 1
+              fi
               echo "Recording the commit given on dispatch: ${SP_VM_COMMIT_INPUT}"
               echo "SP_VM_COMMIT=${SP_VM_COMMIT_INPUT}" >> "$GITHUB_ENV"
               exit 0

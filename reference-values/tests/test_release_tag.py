@@ -101,6 +101,42 @@ class RepublishWorkflowTest(unittest.TestCase):
         self.assertIn("sp-vm-commit", inputs)
         self.assertFalse(inputs["sp-vm-commit"]["required"])
 
+    def test_the_commit_given_by_hand_must_be_a_full_sha(self):
+        # An abbreviation would be published in place of the 40-character
+        # commit the build recorded. spref refuses it too; this is the early,
+        # legible failure. The guard below keeps the two in step.
+        resolve = [
+            step for step in self.steps if step.get("name", "").startswith("Resolve the commit")
+        ]
+        self.assertEqual(len(resolve), 1)
+        self.assertIn("^[0-9a-f]{40}$", resolve[0]["run"])
+
+
+class InterpolationTest(unittest.TestCase):
+    """A dispatch input is data, not shell.
+
+    `build` and `sp-vm-commit` are free-form `type: string` inputs that end up
+    in a `run:` block; interpolating them with ${{ }} pastes their value into
+    the script the runner executes. They go through `env:` instead, and this
+    keeps them there (SUP-1041 review).
+    """
+
+    def run_blocks(self):
+        blocks = {}
+        for step in steps("reference-values.yml", "reference-values"):
+            if step.get("run"):
+                blocks[f"reference-values.yml: {step.get('name')}"] = step["run"]
+        for step in load(ACTION)["runs"]["steps"]:
+            if step.get("run"):
+                blocks[f"action.yml: {step.get('name')}"] = step["run"]
+        return blocks
+
+    def test_no_input_is_interpolated_into_a_shell_script(self):
+        self.assertTrue(self.run_blocks())
+        for where, script in self.run_blocks().items():
+            self.assertNotIn("${{ inputs.", script, where)
+            self.assertNotIn("${{inputs.", script, where)
+
 
 if __name__ == "__main__":
     unittest.main()

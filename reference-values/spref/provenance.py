@@ -12,18 +12,34 @@ the wrong tree - and re-publishing would have replaced a correct
 `sp_vm_commit` with that wrong commit, silently. The tag is fixed at the source
 now; this guard is what makes a re-publication refuse to publish rather than
 overwrite if the two ever disagree again.
+
+A commit id here is always the full 40 characters `git rev-parse` prints.
+Abbreviations are rejected rather than resolved: this module never has a
+repository to resolve them against, and recording `fcdcd76` where the build
+recorded `fcdcd7656853...` would change the published provenance - the exact
+thing the guard exists to prevent - while looking like a match.
 """
 
 import json
 import re
 
-_SHA_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
-
-MIN_PREFIX = 7
+_COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 
 
 class ProvenanceError(Exception):
     pass
+
+
+def parse_commit(value, label="commit"):
+    """Normalise a full git commit id, or raise ProvenanceError."""
+    if not isinstance(value, str):
+        raise ProvenanceError(f"{label}: expected a commit id, got {type(value).__name__}")
+    commit = value.strip().lower()
+    if not _COMMIT_RE.match(commit):
+        raise ProvenanceError(
+            f"{label}: expected a full 40-character git commit id, got {value!r}"
+        )
+    return commit
 
 
 def published_commit(path):
@@ -42,25 +58,12 @@ def published_commit(path):
     commit = manifest.get("sp_vm_commit")
     if commit is None:
         return None
-    if not isinstance(commit, str) or not _SHA_RE.match(commit.strip().lower()):
-        raise ProvenanceError(f"{path}: sp_vm_commit is not a git commit id: {commit!r}")
-    return commit.strip().lower()
+    return parse_commit(commit, f"{path}: sp_vm_commit")
 
 
 def same_commit(left, right):
-    """True when the two commit ids name the same commit.
-
-    One of them may be abbreviated: `git rev-parse` gives 40 hex chars, but a
-    commit passed by hand on a workflow dispatch is usually short.
-    """
-    left = left.strip().lower()
-    right = right.strip().lower()
-    if not _SHA_RE.match(left):
-        raise ProvenanceError(f"not a git commit id: {left!r}")
-    if not _SHA_RE.match(right):
-        raise ProvenanceError(f"not a git commit id: {right!r}")
-    shorter, longer = sorted((left, right), key=len)
-    return len(shorter) >= MIN_PREFIX and longer.startswith(shorter)
+    """True when the two commit ids name the same commit."""
+    return parse_commit(left) == parse_commit(right)
 
 
 def check(commit, published_path, build=None):
@@ -68,10 +71,11 @@ def check(commit, published_path, build=None):
 
     Returns the commit already published (None when the release has none).
     """
+    commit = parse_commit(commit, "the commit to record")
     published = published_commit(published_path)
     if published is None:
         return None
-    if not same_commit(commit, published):
+    if commit != published:
         where = f" of {build}" if build else ""
         raise ProvenanceError(
             f"the commit this run would record ({commit}) is not the commit the published "
