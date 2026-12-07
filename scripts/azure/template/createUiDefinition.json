@@ -302,7 +302,7 @@
             "name": "imageId",
             "type": "Microsoft.Common.TextBox",
             "label": "sp-vm image",
-            "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/518.0.0",
+            "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/519.0.0",
             "toolTip": "A Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id.",
             "constraints": {
               "required": true,
