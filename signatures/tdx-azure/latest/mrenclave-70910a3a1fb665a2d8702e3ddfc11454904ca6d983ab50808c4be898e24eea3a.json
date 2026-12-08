@@ -1,0 +1,7 @@
+{
+  "mrenclave": "70910a3a1fb665a2d8702e3ddfc11454904ca6d983ab50808c4be898e24eea3a",
+  "signature": "k6dtOAAV5NAYknH/o732ugblalhoUQKirqwYQBalXIchrudoI3yH4K9B5O/zI6/oFHwLNi6fEKjJ58+uJo+pbHoyPO1hXPBf08LPbwGuz1lbBUbbUyFfWsNbmcibUKc9CmnqXCPXfU1aScD/clHEcUB+lYXa1vK+TpRq+TvKPJxK1jxmpOXHQPOsQpfIJqhMDQNNehEqdf8Z6VesRP0EuFNp2wtc4lCAkvssioBvlucmtWXekjT97CtUKo/QzVcGoZ28B1Q0WEvGhOFR0+fnFZKzsA/Sq6sUycJutcHYFI1zyvePJrxEP4Y3g9WmsuaWkRaKsGbf4inHlgAryE4cMWDn6kCPJjRmjKt9NnCe3Z2fiTOVUMjppCbkSIutE2LryITRR3jgucf5l9MJ3BqVcyb78VVlYaJmXXxg33/yD3WrYfpQQuA8cflWZu+fVd9xR6rglObraQBcXsTu9xSin0w7MwVjyac6fWL2r4t8y0Z4wNFE/x/JOW7+5fuwLhNQ",
+  "build": "build-523-release",
+  "description": "SUP-1056 / Azure template pin: self-assembly (SUP-984) + SUP-1054 PMTU",
+  "creationDate": "2026-12-08T20:08:16.276Z"
+}
