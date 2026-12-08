@@ -2,6 +2,6 @@
   "mrenclave": "3aff430be5b18a3a1c333341bd82fe55e7c808f72586bf23b1752acbee1b1df5",
   "signature": "GOSBudt6eMjrG9qv7fVmyrxydhnpMLHFv3wJlYEQF84sovLU8Axw5ZssvvJx3FvYBL6cXBDLx3b8M+KRkiyIPP+LFzOqkRufUJ/uBOy3hWsIyOe9xR4jZej9ddzRxWf9tF+i4E8cBykflXrKxmcECL54XVcQrqZ8kicOXPah2OYjA4oY9R2p+ArlYT4P5SRanTm+Y9n+ygJjV98f6RXg/vUVvCuHfUgcSu6rSD5ewR6YiDd+Sde1X3INLAkl1eNXW3emHbBC00EjMfWWBzhTqsNr3kX9vEqFS8OQhLquMJTpXbmWHFrtHCNJIwy/nSIJsz4KuXeB5c65WXl0D6lMeL4XNuLVh8mhYpMig3/dXp9zXY9S9IpLnCtqJdeB9tDAy1xIsuTVWUSJxwRS2AqurwkoXKV9Rw6t5Um26I9FC+u7sbNlB9aHLtcDvOJlTS+dw3hfnzvATrutEsHxObAP1B91AJl2+lKbQKWx9v3csc4LSpY6Pfn9r048n+6GlIwa",
   "build": "build-521-release",
-  "description": "SUP-1054: build-521-release (tcp_mtu_probing=2), non-debug kernel cmdline. release=false on purpose: the sp-vm PR #271 is not merged yet, so this lands in pre-release/ and nothing rotates out of latest/.",
-  "creationDate": "2026-12-08T09:40:20.865Z"
+  "description": "SUP-1054: PMTU blackhole fix, promoted to latest after CTO review",
+  "creationDate": "2026-12-08T10:28:10.013Z"
 }
