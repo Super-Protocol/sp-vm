@@ -73,6 +73,17 @@ because signing an `mrEnclave` is a manual step by the key holder, **which build
 is going to ship has to be settled before anything is signed** — a rebuild after
 signing spends that step twice.
 
+**The pin must be signed before it ships.** A self-assembly worker verifies the
+seed's root CA against the `mrEnclave` registry, fetched at runtime from
+`signatures/<platform>/{latest,pre-release}/` on sp-vm `main`
+(`pki-sync-client` `verifyRootCertificateTrust` → `attestation-common`
+`verifyMrEnclaveSignature`). Nothing here waits for a signature the way
+`cluster.sh`'s `wait_registry` does, so pinning an unsigned build deploys a
+cluster whose seed serves and whose workers reject its root with
+`ca-discovery-root-rejected` - it never forms. The order is therefore: build,
+boot once to read the Azure measurements (`:9180/api/v1/getMeasure`), sign both
+`sev-snp-azure` and `tdx-azure`, and only then move the pin.
+
 ## What it creates
 
 One resource group holds everything:
