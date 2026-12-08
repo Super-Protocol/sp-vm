@@ -1238,11 +1238,14 @@ from a commit that already contains it — `517.0.0` was built three hours befor
 that commit, and all three guests left `/sp` empty while the ARM deployment
 reported success. Two things follow, both now in place:
 
-- the template's `imageId` is pinned to `build-520-release`, whose guest half
+- the template's `imageId` is pinned to `build-523-release`, whose guest half
   can both read the descriptor and form a cluster (`build-518-release` did the
   first and not the second — see D1's seed exception; `build-519-release` was
   the same tree but its release tag pointed at `main`, so it was superseded and
-  deleted rather than shipped with a permanent provenance footnote), and
+  deleted rather than shipped with a permanent provenance footnote;
+  `build-520-release` held this pin until SUP-1056 cut `build-523-release` from
+  `main`, the first release to carry both this guest half and SUP-1054's PMTU
+  fix), and
   `scripts/azure/template/README.md` states the ordering rule for every future
   change under `src/rootfs/` the template depends on, including that a rebuild
   always changes the measurements because the build tag is stamped into the

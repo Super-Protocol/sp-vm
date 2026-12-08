@@ -47,9 +47,15 @@ publishes a terminal `provider-config:descriptor-unsupported` record, so
 `:9180/api/v1/nodeHealth` reports the node `blocked` within seconds and
 `cluster.sh` stops waiting on it. It is still a failure. The rule stands.
 
-**The pin today is `520.0.0` (`build-520-release`)**, built from the commit that
-carries the guest half of this template. `517.0.0` and earlier cannot read what
-this template renders at all; `518.0.0` could read it but could not form a
+**The pin today is `523.0.0` (`build-523-release`)**, cut from `50d2aea` on
+`main` — the first tree that carries both the guest half of this template and
+SUP-1054's `net.ipv4.tcp_mtu_probing = 2`, without which a request body larger
+than the path MTU, sent through a node's own NodePort, is blackholed instead of
+answered. `build-520-release` has the guest half and not the PMTU fix,
+`build-521-release` has it the other way round, so neither of them could be the
+image this template ships: one release has to carry both, and cutting it from
+`main` was the only way to get one (SUP-1056). `517.0.0` and earlier cannot read
+what this template renders at all; `518.0.0` could read it but could not form a
 cluster, because the seed's gossip bootstrap list deadlocked its own swarm-db
 (`docs/09-self-assembly.md` D1). Both faults lived in `src/rootfs/`, neither was
 reachable from the template, and each cost a paid QA run to find. Whoever moves
@@ -83,6 +89,12 @@ cluster whose seed serves and whose workers reject its root with
 `ca-discovery-root-rejected` - it never forms. The order is therefore: build,
 boot once to read the Azure measurements (`:9180/api/v1/getMeasure`), sign both
 `sev-snp-azure` and `tdx-azure`, and only then move the pin.
+
+`build-523-release` is the first pin signed straight into `latest/` rather than
+`pre-release/` (SUP-985 step 1, SUP-1056). That promotion moved the previous
+`latest/` files — `build-488-release` — into `pre-release/` and revoked nothing;
+`getMrEnclaveSignature` reads both folders, so clusters already running on an
+older signed release keep working.
 
 ## What it creates
 
@@ -301,7 +313,7 @@ az sig show --resource-group sp-vm-images --gallery-name sp_vm_images \
 and the template is then deployed with
 
 ```
-imageId=/CommunityGalleries/<public gallery name>/Images/sp-vm-release/Versions/520.0.0
+imageId=/CommunityGalleries/<public gallery name>/Images/sp-vm-release/Versions/523.0.0
 ```
 
 `main.bicep` routes a `/CommunityGalleries/...` or `/SharedGalleries/...` id into
