@@ -411,6 +411,16 @@ RUN SP_BOOT_GATE_HELPERS_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/tes
 ADD rootfs/files/configs/etc/multipath.conf.append /buildroot/files/configs/etc/multipath.conf.append
 ADD rootfs/files/configs/etc/sysctl.conf.append /buildroot/files/configs/etc/sysctl.conf.append
 
+# SUP-1054: path-MTU discovery hardening. sysctl.conf.append above is ADDed to
+# /buildroot and never consumed, so it reaches no guest -- this one goes into
+# the rootfs through sysctl.d, which systemd-sysctl actually reads at boot.
+RUN mkdir -p "${OUTPUTDIR}/etc/sysctl.d"
+ADD rootfs/files/configs/etc/sysctl.d/90-sp-pmtu.conf \
+    ${OUTPUTDIR}/etc/sysctl.d/90-sp-pmtu.conf
+ADD rootfs/tests/test_sysctl_pmtu.sh /buildroot/tests/test_sysctl_pmtu.sh
+RUN chmod 0755 /buildroot/tests/test_sysctl_pmtu.sh
+RUN SP_SYSCTL_PMTU_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_sysctl_pmtu.sh
+
 RUN mkdir -p "${OUTPUTDIR}/sp"
 ADD rootfs/files/configs/etc/systemd/system/hardening-vm.service ${OUTPUTDIR}/etc/systemd/system/hardening-vm.service
 ADD rootfs/files/configs/usr/local/bin/hardening-vm.sh ${OUTPUTDIR}/usr/local/bin/hardening-vm.sh
