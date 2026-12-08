@@ -15,6 +15,13 @@ set -euo pipefail
 #
 #   pki_configure_helper.py swarm-db-join-addresses
 #
+# SUP-984: that answer also depends on this node's vm-mode, so the word
+# pki-vm-mode.service wrote is passed in. A SEED creating the swarm must join
+# nothing - swarm-db treats a failed initial join as fatal, and on a cluster
+# that does not exist yet none of its peers is listening, so a seed handed
+# `peers` minus self exited and restarted every 5s and the deployment never
+# assembled. The helper decides; this script only hands it the inputs.
+#
 # The paths below are overridable so the suite in src/rootfs/tests can run this
 # script against a throwaway root; nothing in the image sets them.
 
@@ -24,6 +31,7 @@ OUTPUT="${SP_SWARM_DB_OUTPUT:-/etc/swarm-db/config.yaml}"
 DATA_DIR="${SP_SWARM_DB_DATA_DIR:-/var/lib/swarm-db}"
 SCHEMA_FILE="${SP_SWARM_DB_SCHEMA_FILE:-/etc/swarm-db/schema.yaml}"
 HELPER="${SP_SWARM_DB_HELPER:-/usr/local/bin/pki-authority/pki_configure_helper.py}"
+VM_MODE_FILE="${SP_SWARM_DB_VM_MODE_FILE:-/etc/swarm/swarm-vm-mode}"
 PYTHON_BIN="${SP_SWARM_DB_PYTHON:-python3}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [generate-swarm-db-config] $*"; }
@@ -71,7 +79,8 @@ fi
 # A failure here is deliberately fatal: a config the gate cannot read would
 # otherwise start swarm-db with an empty bootstrap list, which is how a node
 # silently becomes its own cluster.
-JOIN_ADDRESSES=$("$PYTHON_BIN" "$HELPER" swarm-db-join-addresses --config "$CONFIG")
+JOIN_ADDRESSES=$("$PYTHON_BIN" "$HELPER" swarm-db-join-addresses \
+    --config "$CONFIG" --vm-mode-file "$VM_MODE_FILE")
 log "gossip bootstrap peers: $JOIN_ADDRESSES"
 
 log "generating $OUTPUT (node=$NODE_NAME, advertise=$ADVERTISE_ADDR)..."
