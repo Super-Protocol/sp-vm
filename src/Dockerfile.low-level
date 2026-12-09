@@ -245,7 +245,7 @@ RUN dpkg-deb -x /tmp/ovmf-tdx.deb /tmp/ovmf-tdx \
 ### CentOS Intel TDX OVMF package
 FROM low_level_builder_base AS ovmf_builder_centos_tdx
 ADD --checksum=sha256:c31b41656d0b2908e4a3363948649059a4a93d5a67582694b0ee3792bdfb428e \
-    https://mirror.stream.centos.org/10-stream/AppStream/x86_64/os/Packages/edk2-ovmf-20260221-3.el10.noarch.rpm \
+    https://kojihub.stream.centos.org/kojifiles/packages/edk2/20260221/3.el10/data/signed/8483c65d/noarch/edk2-ovmf-20260221-3.el10.noarch.rpm \
     /tmp/edk2-ovmf.rpm
 RUN cd /tmp \
     && rpm2cpio edk2-ovmf.rpm | cpio -idm './usr/share/edk2/ovmf/OVMF.inteltdx.fd' \
