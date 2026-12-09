@@ -1645,8 +1645,18 @@ GENERATOR = SRC / "rootfs/files/configs/usr/local/bin/generate-swarm-db-config.s
 
 
 class SwarmDbJoinAddresses(unittest.TestCase):
+    """The self-assembly bootstrap list of a node ENROLLING into the swarm.
+
+    `vm_mode="normal"` throughout: that is the mode of every node that is not
+    the seed creating the cluster, and of the seed itself on every boot after
+    the first. The seed's own first boot is SeedJoinsNothing below, and it is
+    the opposite answer from the same config.
+    """
+
     def joined(self, **kwargs) -> list:
-        return helper.build_swarm_db_join_addresses(self_assembly_config(**kwargs))
+        return helper.build_swarm_db_join_addresses(
+            self_assembly_config(**kwargs), helper.VM_MODE_NORMAL
+        )
 
     def test_peers_become_join_addresses_on_the_gossip_port(self):
         self.assertEqual(
@@ -1719,7 +1729,11 @@ class SwarmDbJoinAddresses(unittest.TestCase):
             with self.subTest(**kwargs):
                 data = self_assembly_config(**kwargs)
                 self.assertEqual(
-                    hosts(helper.build_swarm_db_join_addresses(data)),
+                    hosts(
+                        helper.build_swarm_db_join_addresses(
+                            data, helper.VM_MODE_NORMAL
+                        )
+                    ),
                     hosts(helper.self_assembly_peer_servers(data["swarm_db"])),
                 )
 
@@ -1731,6 +1745,147 @@ class SwarmDbJoinAddresses(unittest.TestCase):
         for key in ("bind_port", "advertise_port"):
             with self.subTest(key=key):
                 self.assertIn(f"'{key}': {helper.MEMBERLIST_PORT},", script)
+
+
+class SeedJoinsNothing(unittest.TestCase):
+    """SUP-984: the seed of a fresh deployment must bootstrap against NOTHING.
+
+    swarm-db treats a failed initial join as fatal - a non-empty
+    `memberlist.join_addresses` whose join fails returns an error and the
+    process exits (`swarm-db cluster/cluster.go:336-342`). On a cluster that
+    does not exist yet nothing is listening on any peer, and nothing can be:
+    the workers cannot start swarm-db until they have the seed's CA, and the
+    seed is what serves it. So SUP-988's `peers` minus self, which is right for
+    a joiner, deadlocked the seed - swarm-db exited and restarted every 5s,
+    `swarm-services.service` went with it (`Requires=swarm-db.service`), the
+    PKI authority never stayed up, and `:9443` and `:7946` never opened. From
+    outside, three nodes that looked merely slow for 1800s.
+
+    The legacy bootstrap path never hit this because it renders `[]`, which
+    swarm-db logs as "Starting as first node in cluster". `init` mode now
+    renders the same thing, for the same reason.
+
+    swarm-db's fatal join is deliberately left alone: for a joiner it is the
+    only thing between a failed join and a node that becomes its own cluster.
+    """
+
+    def test_a_seed_creating_the_swarm_joins_nothing(self):
+        self.assertEqual(
+            helper.build_swarm_db_join_addresses(
+                self_assembly_config(), helper.VM_MODE_INIT
+            ),
+            [],
+        )
+
+    def test_the_same_config_in_normal_mode_joins_its_peers(self):
+        # One config, one node, opposite answers: the vm-mode is the only input
+        # that differs, which is what makes the seed's reboot safe.
+        data = self_assembly_config(advertise="10.0.0.5:7946")
+        self.assertEqual(
+            helper.build_swarm_db_join_addresses(data, helper.VM_MODE_INIT), []
+        )
+        self.assertEqual(
+            helper.build_swarm_db_join_addresses(data, helper.VM_MODE_NORMAL),
+            ["10.0.0.4:7946", "10.0.0.6:7946"],
+        )
+
+    def test_init_wins_over_a_peers_list_of_any_shape(self):
+        for kwargs in (
+            {},
+            {"advertise": "10.0.0.5"},
+            {"peers": ["10.0.0.4:9443", "10.0.0.5", "10.0.0.6"]},
+            {"peers": ["[2001:db8::4]:7946"], "advertise": "2001:db8::4"},
+        ):
+            with self.subTest(**kwargs):
+                self.assertEqual(
+                    helper.build_swarm_db_join_addresses(
+                        self_assembly_config(**kwargs), helper.VM_MODE_INIT
+                    ),
+                    [],
+                )
+
+    def test_a_missing_or_unexpected_vm_mode_is_refused(self):
+        # Neither default is safe, so there is no default: "no peers" on a
+        # worker is SUP-988, "peers" on a seed is the deadlock above.
+        for vm_mode in (None, "", "INIT", "bootstrap", "normal ", 1):
+            with self.subTest(vm_mode=vm_mode):
+                with self.assertRaises(ValueError) as caught:
+                    helper.build_swarm_db_join_addresses(
+                        self_assembly_config(), vm_mode
+                    )
+                self.assertIn("vm-mode", str(caught.exception))
+
+    def test_the_path_the_detector_writes_is_the_path_the_renderer_reads(self):
+        # A tripwire across three files. pki-vm-mode.sh writes the word,
+        # generate-swarm-db-config.sh names the file it passes in, and this
+        # module holds the reader's default. They are the same path spelled
+        # three times: if one moves, every self-assembly node refuses to render
+        # its swarm-db config, because the reader is looking at a file nobody
+        # writes. Same shape as the gossip-port tripwire above.
+        writer = (SRC / "rootfs/files/configs/usr/local/bin/pki-vm-mode.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            f'"${{SP_VM_MODE_OUTPUT:-{helper.SWARM_VM_MODE_FILE}}}"', writer
+        )
+        self.assertIn(
+            f'"${{SP_SWARM_DB_VM_MODE_FILE:-{helper.SWARM_VM_MODE_FILE}}}"',
+            GENERATOR.read_text(encoding="utf-8"),
+        )
+
+    def test_the_mode_the_detector_writes_is_the_mode_the_renderer_reads(self):
+        # A tripwire across the two halves of SUP-984's fix: detect_swarm_pki_state
+        # writes one of these words to /etc/swarm/swarm-vm-mode and this renderer
+        # reads it back. If one side ever spells it differently, every
+        # self-assembly node refuses to render rather than guessing - loud, but
+        # only because the words are named in one place.
+        self.assertEqual(
+            {helper.VM_MODE_INIT, helper.VM_MODE_NORMAL}, {"init", "normal"}
+        )
+        self.assertEqual(
+            helper.detect_swarm_pki_state(config(join=["10.0.0.10:7946"], ca=CA, servers=["10.0.0.10:9443"])),
+            helper.VM_MODE_NORMAL,
+        )
+        self.assertEqual(helper.detect_swarm_pki_state(config()), helper.VM_MODE_INIT)
+
+
+class VmModeFileIsReadNotRecomputed(unittest.TestCase):
+    """read_vm_mode() takes the word pki-vm-mode.service already wrote.
+
+    Not recomputed: detect_swarm_pki_state() probes peers and persists the
+    seed's quiet-window timestamp, so a second call could reach a different
+    verdict than the one the boot is already acting on.
+    """
+
+    def read(self, body: str | None) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "swarm-vm-mode"
+            if body is not None:
+                path.write_text(body, encoding="utf-8")
+            return helper.read_vm_mode(path)
+
+    def test_the_word_is_read_with_its_trailing_newline_stripped(self):
+        # run_get_vm_mode writes f"{mode}\n", so the newline is the normal case.
+        for body, expected in (
+            ("init\n", "init"),
+            ("normal\n", "normal"),
+            ("init", "init"),
+            ("  normal  \n", "normal"),
+            ("init\nleftover\n", "init"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.read(body), expected)
+
+    def test_an_absent_file_names_the_unit_that_should_have_written_it(self):
+        with self.assertRaises(ValueError) as caught:
+            self.read(None)
+        self.assertIn("pki-vm-mode.service", str(caught.exception))
+
+    def test_an_empty_or_unexpected_word_is_refused(self):
+        for body in ("", "\n", "nonsense\n", "INIT\n"):
+            with self.subTest(body=body):
+                with self.assertRaises(ValueError):
+                    self.read(body)
 
 
 class LegacySwarmDbJoinAddressesAreUntouched(unittest.TestCase):
@@ -1768,13 +1923,17 @@ class LegacySwarmDbJoinAddressesAreUntouched(unittest.TestCase):
 class SwarmDbJoinAddressesCommand(unittest.TestCase):
     """The subcommand generate-swarm-db-config.sh actually calls."""
 
-    def run_command(self, body: str):
+    def run_command(self, body: str, vm_mode: str | None = "normal"):
         with tempfile.TemporaryDirectory() as tmp:
             config_path = Path(tmp) / "config.yaml"
             config_path.write_text(body, encoding="utf-8")
+            vm_mode_path = Path(tmp) / "swarm-vm-mode"
+            if vm_mode is not None:
+                vm_mode_path.write_text(f"{vm_mode}\n", encoding="utf-8")
             return subprocess.run(
                 [sys.executable, str(HELPER), "swarm-db-join-addresses",
-                 "--config", str(config_path)],
+                 "--config", str(config_path),
+                 "--vm-mode-file", str(vm_mode_path)],
                 capture_output=True, text=True,
             )
 
@@ -1807,6 +1966,34 @@ class SwarmDbJoinAddressesCommand(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
+
+    def test_a_seed_gets_an_empty_list_through_the_subcommand(self):
+        # The whole of SUP-984's fix, as generate-swarm-db-config.sh sees it.
+        result = self.run_command(
+            yaml.dump(self_assembly_config(advertise="10.0.0.5")), vm_mode="init"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [])
+
+    def test_a_missing_vm_mode_file_stops_the_render(self):
+        # The generator splices stdout into the config it renders under `set -e`,
+        # so a non-zero exit keeps swarm-db from starting. Printing a fallback
+        # would start it isolated (a worker) or deadlocked (a seed) instead.
+        result = self.run_command(
+            yaml.dump(self_assembly_config()), vm_mode=None
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("pki-vm-mode.service", result.stderr)
+
+    def test_a_legacy_config_renders_without_a_vm_mode_file(self):
+        # Most of the fleet has no self-assembly gate, and a render that needed
+        # the vm-mode would break every one of those swarms.
+        data = config(join=["10.0.0.10:7946"], ca=CA)
+        data["pki_authority"]["servers"] = ["10.0.0.10:9443"]
+        result = self.run_command(yaml.dump(data), vm_mode=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["10.0.0.10:7946"])
 
 
 class RootNetworkIdRendering(unittest.TestCase):

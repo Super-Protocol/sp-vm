@@ -1,0 +1,39 @@
+[Unit]
+Description=Import the container images built into this release into podman
+After=network-online.target local-fs.target swarm-init.service
+Requires=swarm-init.service
+# The import writes several GB into podman's store on /var.
+RequiresMountsFor=/var /var/lib /var/lib/containers
+# SUP-375: retry forever, but never faster than RestartSec.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# SUP-983: the archives are a few GB of gzip to expand onto a freshly
+# formatted encrypted disk, so the attempt is the longest in the image - but it
+# is still ONE bounded attempt, with systemd owning the retry (SUP-375). The
+# runner's 840s cap plus 10s of SIGKILL grace sits inside TimeoutStartSec,
+# which leaves ~50s of headroom for the verdict, as swarm-init.service does.
+TimeoutStartSec=900
+Restart=on-failure
+RestartSec=30
+ExecStart=/usr/local/bin/sp-boot-attempt.sh \
+    --unit swarm-images-load.service \
+    --timeout 840 \
+    --action "importing the built-in container images into podman" \
+    --impact "This node has no swarm-node, swarm-cloud-api, swarm-cloud-ui or" \
+    --impact "auth-service image, so swarm-node and swarm-services stay down." \
+    --detail "full log:  /var/log/swarm-images-load.log" \
+    --detail "layout:    /usr/local/lib/swarm-baked/images/store (one shared blob store)" \
+    --detail "list:      /etc/swarm/baked-images (written by swarm-init)" \
+    -- /bin/bash /usr/local/bin/swarm-images-load.sh
+# An import that only succeeds after boot has to revive the units it gated:
+# their start jobs died with JOB_DEPENDENCY, and Restart= cannot help a unit
+# whose start job never ran.
+ExecStartPost=-/usr/bin/systemctl --no-block start swarm-node.service swarm-services.service
+StandardOutput=append:/var/log/swarm-images-load.log
+StandardError=append:/var/log/swarm-images-load.log
+
+[Install]
+WantedBy=multi-user.target

@@ -4,8 +4,11 @@
 FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS rootfs_base
 
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
+ARG UBUNTU_SNAPSHOT_PROBE_PATH=pool/main/a/adduser/adduser_3.137ubuntu1_all.deb
 ARG SOURCE_DATE_EPOCH=1783987200
-RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
+ADD general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
+RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
+    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
@@ -16,14 +19,16 @@ RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
         > /etc/apt/sources.list \
     && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
         "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
+    && /buildroot/files/scripts/snapshot_preflight.sh \
     && attempt=1 \
-    && until apt-get update -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 6 ]; then exit 1; fi; \
+    && until apt-get update $snapshot_apt_options -o APT::Update::Error-Mode=any; do \
+        if [ "$attempt" -ge 3 ]; then exit 1; fi; \
         echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
         attempt=$((attempt + 1)); \
         sleep 15; \
     done \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install $snapshot_apt_options \
+        -y --no-install-recommends \
         wget gcc make build-essential debootstrap gettext \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -38,12 +43,18 @@ WORKDIR /buildroot
 
 ADD general/files/scripts/log.sh /buildroot/files/scripts/
 
+# SUP-983: the debootstrap below is minutes of work, and only the stages that
+# build the guest rootfs need it. Splitting it off leaves rootfs_base as what
+# the stages that merely fetch and verify a pinned artifact actually use - apt
+# pointed at the pinned snapshot, and nothing else - so --target on one of them
+# is seconds rather than a whole base system.
+FROM rootfs_base AS rootfs_base_debootstrapped
 ADD rootfs/files/scripts/create_base_system.sh /buildroot/files/scripts/
 ADD rootfs/files/configs/etc/resolv.conf /buildroot/files/configs/etc/resolv.conf
 RUN /buildroot/files/scripts/create_base_system.sh
 
 ### Start low-level release assets ###
-FROM rootfs_base AS low_level_release_download
+FROM rootfs_base_debootstrapped AS low_level_release_download
 ARG LOW_LEVEL_RELEASE=sp-vm-low-level-v4
 ARG LOW_LEVEL_SHA256SUMS=826a1b3043e9be8b402059485a7ada19c693f19a22572f1e0f9fe4df7b521036
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -74,7 +85,7 @@ FROM scratch AS low_level_assets
 COPY --from=low_level_release_download /low-level-release/ /
 
 ### Start swarm-db schema (GitHub Release from swarm-cloud) ###
-FROM rootfs_base AS swarm_db_schema_download
+FROM rootfs_base_debootstrapped AS swarm_db_schema_download
 ARG SWARM_DB_SCHEMA_RELEASE=schema-v1.1.0
 ARG SWARM_DB_SCHEMA_SHA256=cf20aa0329c0738c5995a7e3e36b1cc16f6714dfcd94ec795954e19430c76715
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -93,7 +104,7 @@ RUN set -eu; \
 FROM scratch AS swarm_db_schema
 COPY --from=swarm_db_schema_download /swarm-db-schema/schema.yaml /schema.yaml
 
-FROM rootfs_base AS swarm_db_schema_validated
+FROM rootfs_base_debootstrapped AS swarm_db_schema_validated
 ARG SWARM_DB_SCHEMA_SHA256=cf20aa0329c0738c5995a7e3e36b1cc16f6714dfcd94ec795954e19430c76715
 COPY --from=swarm_db_schema /schema.yaml /swarm-db-schema/schema.yaml
 RUN set -eu; \
@@ -101,7 +112,81 @@ RUN set -eu; \
     printf '%s  %s\n' "$SWARM_DB_SCHEMA_SHA256" /swarm-db-schema/schema.yaml | sha256sum --check -
 ### End swarm-db schema ###
 
-FROM rootfs_base AS low_level_assets_validated
+### Start baked private runtime artifacts (SUP-983) ###
+# A one-click Azure deployment must form a cluster from a provider config that
+# carries no Super Protocol credential, so every private runtime artifact is
+# fetched HERE, at image-build time, and installed into the rootfs. The build
+# is handed a read-only token through a BuildKit secret, which never reaches a
+# layer; the running node never holds a credential. `tags.*` and `github.token`
+# survive untouched as optional overrides, so an operator config that sets them
+# still downloads at runtime exactly as before.
+#
+# Nothing is published by any of this: swarm-cloud and swarm-db stay internal
+# and the ghcr packages stay private. The pin table and the reasoning live in
+# rootfs/files/scripts/baked_artifacts.sh; see docs/09-self-assembly.md D4.
+#
+# Two named BuildKit contexts replace the two download stages for a build that
+# has the artifacts on disk instead of a token (scripts/build_image.sh):
+#   --build-context swarm_private_releases=<dir with the release assets>
+#   --build-context swarm_baked_images=<dir with the oci-archive tars>
+# Both override paths are re-verified against the same pins.
+FROM rootfs_base AS swarm_private_release_download
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
+ADD rootfs/files/scripts/fetch_private_releases.sh /buildroot/files/scripts/
+RUN --mount=type=secret,id=github_token,required=true \
+    bash /buildroot/files/scripts/fetch_private_releases.sh
+
+FROM scratch AS swarm_private_releases
+COPY --from=swarm_private_release_download /releases/ /
+
+FROM rootfs_base AS swarm_private_releases_validated
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
+ADD rootfs/files/scripts/validate_private_releases.sh /buildroot/files/scripts/
+COPY --from=swarm_private_releases / /releases/
+RUN bash /buildroot/files/scripts/validate_private_releases.sh
+
+# Both the copy and the re-verification need skopeo and nothing else, so it is
+# installed once here rather than in each. Two installs doubled the exposure to
+# a degraded archive, and that is what failed run 47353917930 - the release
+# assets were already fetched and verified by then.
+FROM rootfs_base AS skopeo_base
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends skopeo \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM skopeo_base AS swarm_image_download
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
+ADD rootfs/files/scripts/fetch_baked_images.sh /buildroot/files/scripts/
+# ghcr_token is optional so a local build can pass one credential. CI passes a
+# separate one, which today holds the same classic PAT: the five packages
+# inherit swarm-cloud's access, so no per-repository grant is on offer and the
+# job's own GITHUB_TOKEN cannot read them (SUP-983, CTO 2026-12-03). Absent,
+# the script falls back to github_token.
+RUN --mount=type=secret,id=github_token,required=true \
+    --mount=type=secret,id=ghcr_token,required=false \
+    bash /buildroot/files/scripts/fetch_baked_images.sh
+
+FROM scratch AS swarm_baked_images
+COPY --from=swarm_image_download /images/ /
+
+FROM skopeo_base AS swarm_baked_images_validated
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
+ADD rootfs/files/scripts/validate_baked_images.sh /buildroot/files/scripts/
+COPY --from=swarm_baked_images / /images/
+RUN bash /buildroot/files/scripts/validate_baked_images.sh
+### End baked private runtime artifacts ###
+
+FROM rootfs_base_debootstrapped AS low_level_assets_validated
 COPY --from=low_level_assets / /low-level/
 RUN set -eu; \
     test -s /low-level/vmlinuz; \
@@ -114,7 +199,7 @@ RUN set -eu; \
         || { echo "Low-level export must be flat, found: $unexpected" >&2; exit 1; }
 ### End low-level release assets ###
 
-FROM rootfs_base AS rootfs_builder
+FROM rootfs_base_debootstrapped AS rootfs_builder
 
 COPY --from=low_level_assets_validated /low-level/*.deb ${OUTPUTDIR}/kernel_deb/
 ADD rootfs/files/scripts/install_kernel.sh /buildroot/files/scripts/
@@ -330,6 +415,16 @@ RUN SP_BOOT_GATE_HELPERS_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/tes
 ADD rootfs/files/configs/etc/multipath.conf.append /buildroot/files/configs/etc/multipath.conf.append
 ADD rootfs/files/configs/etc/sysctl.conf.append /buildroot/files/configs/etc/sysctl.conf.append
 
+# SUP-1054: path-MTU discovery hardening. sysctl.conf.append above is ADDed to
+# /buildroot and never consumed, so it reaches no guest -- this one goes into
+# the rootfs through sysctl.d, which systemd-sysctl actually reads at boot.
+RUN mkdir -p "${OUTPUTDIR}/etc/sysctl.d"
+ADD rootfs/files/configs/etc/sysctl.d/90-sp-pmtu.conf \
+    ${OUTPUTDIR}/etc/sysctl.d/90-sp-pmtu.conf
+ADD rootfs/tests/test_sysctl_pmtu.sh /buildroot/tests/test_sysctl_pmtu.sh
+RUN chmod 0755 /buildroot/tests/test_sysctl_pmtu.sh
+RUN SP_SYSCTL_PMTU_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_sysctl_pmtu.sh
+
 RUN mkdir -p "${OUTPUTDIR}/sp"
 ADD rootfs/files/configs/etc/systemd/system/hardening-vm.service ${OUTPUTDIR}/etc/systemd/system/hardening-vm.service
 ADD rootfs/files/configs/usr/local/bin/hardening-vm.sh ${OUTPUTDIR}/usr/local/bin/hardening-vm.sh
@@ -408,11 +503,36 @@ ADD rootfs/files/configs/usr/local/bin/swarm-cloud-ui.sh ${OUTPUTDIR}/usr/local/
 RUN chmod +x ${OUTPUTDIR}/usr/local/bin/swarm-cloud-ui.sh
 ADD rootfs/files/configs/usr/local/bin/kubectl ${OUTPUTDIR}/usr/local/bin/kubectl
 RUN chmod +x ${OUTPUTDIR}/usr/local/bin/kubectl
-# swarm-db binary is downloaded at runtime by swarm-init (tags.swarm_db in /sp/swarm/config.yaml)
+# The swarm-db and swarm-host-agent binaries now ship inside the image (see
+# "baked private runtime artifacts"); swarm-init copies them into place unless
+# tags.swarm_db / tags.host_agent ask for a runtime download instead.
 # provision plugins at /etc/swarm-cloud/services are mounted into the swarm-node container at runtime
 RUN mkdir -p "${OUTPUTDIR}/etc/swarm-db" "${OUTPUTDIR}/etc/swarm-services"
 COPY --from=swarm_db_schema_validated /swarm-db-schema/schema.yaml ${OUTPUTDIR}/etc/swarm-db/schema.yaml
 
+# SUP-983: the built-in copies of every private runtime artifact, plus the
+# version record swarm-init reads to decide what the absence of a tags.* entry
+# means. Copied straight into the rootfs rather than staged first: the archives
+# are ~2.5 GB, and a staging copy would hold a second one on the builder's disk
+# for the rest of the build.
+ARG BAKED_ROOT_IN_IMAGE=/usr/local/lib/swarm-baked
+COPY --from=swarm_private_releases_validated /baked/bin/ ${OUTPUTDIR}${BAKED_ROOT_IN_IMAGE}/bin/
+COPY --from=swarm_private_releases_validated /baked/etc/ ${OUTPUTDIR}${BAKED_ROOT_IN_IMAGE}/etc/
+COPY --from=swarm_baked_images_validated /images/ ${OUTPUTDIR}${BAKED_ROOT_IN_IMAGE}/images/
+ADD rootfs/files/scripts/baked_artifacts.sh /buildroot/files/scripts/
+ADD rootfs/files/scripts/install_baked_artifacts.sh /buildroot/files/scripts/
+RUN bash /buildroot/files/scripts/install_baked_artifacts.sh
+
+# swarm-images-load: imports the baked oci-archives into podman's store before
+# anything tries to pull them. A separate unit on purpose - the state disk is
+# reformatted on every boot (initramfs init.sh), so the import is minutes of
+# disk work on every boot and must not spend swarm-init's bounded attempt
+# (SUP-375).
+ADD rootfs/files/configs/etc/systemd/system/swarm-images-load.service ${OUTPUTDIR}/etc/systemd/system/swarm-images-load.service
+ADD rootfs/files/configs/usr/local/bin/swarm-images-load.sh ${OUTPUTDIR}/usr/local/bin/swarm-images-load.sh
+RUN chmod +x ${OUTPUTDIR}/usr/local/bin/swarm-images-load.sh
+RUN ln -sf /etc/systemd/system/swarm-images-load.service \
+    "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/swarm-images-load.service"
 
 # make /opt/swarm-cloud-api point to built swarm-cloud artifacts
 RUN mkdir -p ${OUTPUTDIR}/opt && ln -s /usr/local/lib/swarm-cloud-api ${OUTPUTDIR}/opt/swarm-cloud-api
@@ -476,6 +596,12 @@ ADD rootfs/files/configs/python/requirements.lock /buildroot/files/configs/pytho
 ADD rootfs/files/scripts/install_python_deps.sh /buildroot/files/scripts/
 RUN --security=insecure bash /buildroot/files/scripts/install_python_deps.sh
 
+# SUP-983: provision-plugin-sdk, which every provision plugin imports and which
+# is on no package index, so nothing could install it at boot without a token.
+COPY --from=swarm_private_releases_validated /baked/python/ /buildroot/files/configs/python/sdk/
+ADD rootfs/files/scripts/install_provision_plugin_sdk.sh /buildroot/files/scripts/
+RUN --security=insecure bash /buildroot/files/scripts/install_provision_plugin_sdk.sh
+
 # Build info
 ARG SP_VM_IMAGE_VERSION
 RUN bash -c '[[ -n "$SP_VM_IMAGE_VERSION" ]] && echo "$SP_VM_IMAGE_VERSION" > "${OUTPUTDIR}/etc/sp-release"'
@@ -506,6 +632,7 @@ COPY --from=rootfs_artifact /output/rootfs-artifacts/ /
 FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS image_builder
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
+ARG UBUNTU_SNAPSHOT_PROBE_PATH=pool/main/a/adduser/adduser_3.137ubuntu1_all.deb
 ARG SOURCE_DATE_EPOCH=1783987200
 ARG ROOTFS_UUID=9d8ae77c-0f99-4b4c-a919-0de57b426ced
 ARG ROOTFS_DIR_HASH_SEED=7ebf1975-28bf-544d-948f-5bb483eff52e
@@ -520,7 +647,9 @@ ARG BIOS_PART_GUID=f4958893-2686-4bca-8251-1499197a2774
 ARG ESP_PART_GUID=58f79298-702d-4a8b-b53c-73a76da19e77
 ARG ROOTFS_PART_GUID=ec6a4d3f-0f19-47df-9c1f-8f221bbf175b
 ARG ROOTFS_HASH_PART_GUID=672b89b6-76c3-45a5-af55-0a401f2d5a6f
-RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
+ADD general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
+RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
+    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
@@ -532,14 +661,15 @@ RUN rm -f /etc/apt/sources.list.d/ubuntu.sources \
     && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
         "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
     && rm -rf /var/lib/apt/lists/* \
+    && /buildroot/files/scripts/snapshot_preflight.sh \
     && attempt=1 \
-    && until apt-get update -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 6 ]; then exit 1; fi; \
+    && until apt-get update $snapshot_apt_options -o APT::Update::Error-Mode=any; do \
+        if [ "$attempt" -ge 3 ]; then exit 1; fi; \
         echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
         attempt=$((attempt + 1)); \
         sleep 15; \
     done \
-    && apt-get install -y --no-install-recommends \
+    && apt-get install $snapshot_apt_options -y --no-install-recommends \
         cryptsetup-bin dosfstools e2fsprogs faketime gdisk gettext-base \
         grub-pc-bin grub-efi-amd64-bin grub2-common kpartx mtools util-linux \
         zstd \

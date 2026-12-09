@@ -1,0 +1,7 @@
+{
+  "mrenclave": "01737ba75b18e1a85a71b2cf9082041e569a38cd8182f1d49acb6e3cb072dcc4",
+  "signature": "PhdcAFTwz94OKZHlH8lwn22Yf5d+YG34uvD4XFeI6lO/HQI0tyyTIorxIAAQ5tKCJuli2PLG54M4LTe24IDnnm+U9PtXS49LVQTo98nHspOiJNzKY4U0N93M6eZiup1QvCpiOJSmVwKe0GwXjxAWHTjLZG6dfZz1Fo6RiotbBfLwMqf+ihmFfugdCF+CUBmGsmmHxDJBU8H1eBx8XBu0jLXOhyprkLaG1nXokWpxlsMjRdZezBZx1JrCOJ91VfeogfnOmTqzcu1C5M2LyON+DWBe30COAN3jZ4m30Q9Y7GX9X3vUtXWEEtGHx/j+oVxpcw0nK5tIr3LAZ04Id5tkerG5t9rp5aLg+WNkaeEbYpH3ox0iberny20ZV5rJRR50V1UYqLSANk3gw3d4iHGqWy2ulIncZhOz4dniC4mX57cCbeo6yJQ9buOSyiXOZ8oxSTYuntZ5QCzcvn9tKec/EqrpAarZKE/Gp4ouR4YUA5LubptYWaOABVEozAMA9PuF",
+  "build": "build-517-release",
+  "description": "sp-vm build-517-release tdx-azure launch measurement (Azure Standard_DC8es_v6 westus3, read from sp-vm-sup983-a-tdx :9180/api/v1/getMeasure, same value on two nodes with different provider configs); SUP-983",
+  "creationDate": "2026-12-04T23:34:10.930Z"
+}

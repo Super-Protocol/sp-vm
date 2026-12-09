@@ -1,0 +1,7 @@
+{
+  "mrenclave": "819796c4ba41d638f8279ee43fd041ed81d44f9d3ed5ede2b4721ed8af33f2c2",
+  "signature": "NREHDLe5Dgz3s800rOaLLCxbfX4VRJXOWmtdiwJMxKtDTyiReuj9qG+BMjn2Ytyju+e83xR/LlRfrjyBTNHNzc87aDA7SKrFnGTYh6mVlCuD9BLn9+VeccgAOMMAoIzJUpuJ0Uzpafyg+O7Xs+W6hsEkG30m0OrWDbWmMTitmvqRY5URf8HtrZ6bl9D3kWYceN1GUgGSgjuwBsFXZ1g9xCmT6dI4O6L1i0ShDGHRQ3AcmpoULmYiiBWUpoGla19XuITwSzbJUupQFJ6QWBIWwwLoaQQ9CzjgpebnLSdomNseLBY6ZDHT2YHGaD0mGxd7DwZkfm/AN+ZUGd2hYf/faG3BcWbs5kKZ96GpCHvsbckemdCgpZ9yVkKlMOZ9+UR+ZFwaP0X9Lv78tskYovTLpN49BioPeX/O2HSf0LTJunqmlaZ/almAoQWC4HeJ1mTlg+wep2gW9n90WBE7Kd8RB/3zcZl44thwKB1NMW9dPyzwSrLjkyalz2cJ8xcO4eje",
+  "build": "build-517-release",
+  "description": "sp-vm build-517-release sev-snp-azure launch measurement (Azure Standard_DC8as_v5 eastus, read from sp-vm-sup983-b-sev :9180/api/v1/getMeasure); SUP-983",
+  "creationDate": "2026-12-04T23:34:46.108Z"
+}

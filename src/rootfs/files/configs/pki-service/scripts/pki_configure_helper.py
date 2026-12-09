@@ -17,6 +17,14 @@ from typing import NamedTuple
 import yaml
 
 SWARM_KEY_FILE = "/etc/swarm/swarm.key"
+# The two values detect_swarm_pki_state() can return, and the file
+# pki-vm-mode.service writes one of them to. Named rather than spelled twice:
+# the renderer below now READS this word back, so the writer and the reader have
+# to agree, and a typo in either is a node that gossips against the wrong set.
+VM_MODE_INIT = "init"
+VM_MODE_NORMAL = "normal"
+SWARM_VM_MODE_FILE = "/etc/swarm/swarm-vm-mode"
+
 SWARM_CPU_TYPE_FILE = "/etc/swarm/swarm-cpu-type"
 SWARM_NETWORK_TYPE_FILE = "/etc/swarm/swarm-network-type"
 SWARM_MAA_ENDPOINT_FILE = "/etc/swarm/swarm-maa-endpoint"
@@ -1174,7 +1182,7 @@ def detect_swarm_pki_state(
                 "'swarm_db.bootstrap' is set and this config names an existing swarm: "
                 "enrolling in 'normal' mode, the chain and the swarm key are not regenerated",
             )
-        return "normal"
+        return VM_MODE_NORMAL
 
     if has_join_addresses or has_ca_bundle or has_servers:
         raise ValueError(
@@ -1201,7 +1209,7 @@ def detect_swarm_pki_state(
             "bootstrapped a swarm this mode generates a second, unrelated chain",
         )
 
-    return "init"
+    return VM_MODE_INIT
 
 
 def ensure_mapping(value, field_name: str, *, allow_empty: bool = True) -> dict:
@@ -1380,13 +1388,79 @@ def self_assembly_memberlist_join_addresses(swarm_db: dict) -> list[str]:
     return self_assembly_peer_addresses(swarm_db, MEMBERLIST_PORT)
 
 
-def build_swarm_db_join_addresses(config_data: dict):
+def read_vm_mode(vm_mode_path: Path) -> str:
+    """The word pki-vm-mode.service already wrote: `init` or `normal`.
+
+    Read back, never recomputed. detect_swarm_pki_state() probes peers and
+    persists the seed's quiet-window timestamp, so calling it a second time here
+    could reach a different verdict than the one this boot is already acting on.
+    The renderer has to AGREE with the vm-mode, not hold an opinion of its own.
+
+    Ordering makes the file certain to exist by the time this runs:
+    generate-swarm-db-config.sh is swarm-db.service's ExecStartPre,
+    swarm-db.service requires and follows pki-authority-sync.service, and that
+    requires and follows pki-vm-mode.service - which is the unit that writes it.
+    A seed skips pki-authority-sync on its ExecCondition, which systemd counts
+    as success for dependents and still honours the ordering.
+
+    So an unreadable file is a broken image, not a race, and it raises. The
+    alternative - falling back to "no peers" - is the one outcome worth
+    refusing: on a worker that is a node which quietly becomes a swarm of one,
+    which is the whole of SUP-988.
+    """
+    try:
+        first_line = vm_mode_path.read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, IndexError) as error:
+        raise ValueError(
+            f"Cannot read the vm-mode from {vm_mode_path}: {error}. "
+            "pki-vm-mode.service writes it before anything that reads it starts, "
+            "so this node's boot order is broken"
+        ) from error
+
+    vm_mode = first_line.strip()
+    if vm_mode not in (VM_MODE_INIT, VM_MODE_NORMAL):
+        raise ValueError(
+            f"Unexpected vm-mode {vm_mode!r} in {vm_mode_path}: "
+            f"expected {VM_MODE_INIT!r} or {VM_MODE_NORMAL!r}"
+        )
+    return vm_mode
+
+
+def build_swarm_db_join_addresses(config_data: dict, vm_mode: str | None = None):
     """The `memberlist.join_addresses` this node's swarm-db config must carry.
 
     Which of the two peer surfaces answers that question is decided HERE, by the
     same `read_ca_discovery` gate that decides the vm-mode, and not a second
     time by the renderer: generate-swarm-db-config.sh asks this and splices in
     the answer.
+
+    On the self-assembly path the answer also depends on `vm_mode`, which the
+    caller must supply; the legacy path never reads it.
+
+    **A seed in `init` mode gets an EMPTY list.** SUP-988 made this function
+    hand every self-assembly node `peers` minus self, which is right for a
+    joiner and deadlocks the seed. swarm-db treats a failed initial join as
+    fatal (`swarm-db cluster/cluster.go:336-342`): with a non-empty list it
+    returns an error and the process exits. On a cluster that does not exist
+    yet, nothing is listening on any peer - the workers cannot run swarm-db
+    until they have the seed's CA, and the seed is what serves it - so the
+    seed's swarm-db exited and systemd restarted it every 5s forever.
+    `swarm-services.service` has `Requires=swarm-db.service`, so the PKI
+    authority never stayed up either, and `:9443` and `:7946` never opened: the
+    deployment could not assemble, and the one node able to break the tie was
+    the one blocked on the others. The legacy bootstrap path never hit this
+    because it renders `join_addresses: []`, which swarm-db reads as "first node
+    in cluster" (QA + CTO, SUP-984).
+
+    An empty list is exactly as correct as it is on the legacy path: a node in
+    `init` mode is creating the swarm, so there is nothing to join. The seed's
+    own reboot is unaffected - its peers serve a CA by then, so the seed
+    resolves `normal` and gets `peers` minus self, which is how it rejoins the
+    swarm it created.
+
+    swarm-db's fatal join is left alone deliberately. For a joiner it is the
+    right behaviour and the only thing standing between a failed join and a
+    node that silently becomes its own cluster.
 
     Deliberately unannotated: the legacy branch hands back whatever the config
     holds, which is a string list in every config in use and is not inspected
@@ -1401,6 +1475,15 @@ def build_swarm_db_join_addresses(config_data: dict):
     )
 
     if read_ca_discovery(pki_authority) is not None:
+        if vm_mode not in (VM_MODE_INIT, VM_MODE_NORMAL):
+            raise ValueError(
+                "A self-assembly config needs this node's vm-mode to render its "
+                f"gossip bootstrap list, got {vm_mode!r}: a seed creating the "
+                "swarm must join nothing, a node enrolling into it must join its "
+                "peers"
+            )
+        if vm_mode == VM_MODE_INIT:
+            return []
         return self_assembly_memberlist_join_addresses(swarm_db)
 
     # The legacy surface, returned exactly as the config carries it - not
@@ -1734,7 +1817,9 @@ def run_configure_sync_client(config_path: Path, output_path: Path) -> int:
         return 1
 
 
-def run_swarm_db_join_addresses(config_path: Path) -> int:
+def run_swarm_db_join_addresses(
+    config_path: Path, vm_mode_path: Path = Path(SWARM_VM_MODE_FILE)
+) -> int:
     """Print the memberlist bootstrap list as a JSON array on stdout.
 
     stdout rather than an `--output` file, unlike every other subcommand here:
@@ -1748,7 +1833,17 @@ def run_swarm_db_join_addresses(config_path: Path) -> int:
 
     try:
         config_data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        join_addresses = build_swarm_db_join_addresses(config_data)
+        # Read only where it is needed: a legacy config must keep rendering on
+        # an image whose vm-mode file this subcommand never had to look at.
+        pki_authority = ensure_mapping(
+            config_data.get("pki_authority") or {}, "pki_authority"
+        )
+        vm_mode = (
+            read_vm_mode(vm_mode_path)
+            if read_ca_discovery(pki_authority) is not None
+            else None
+        )
+        join_addresses = build_swarm_db_join_addresses(config_data, vm_mode)
         print(json.dumps(join_addresses))
         return 0
     except Exception as error:
@@ -1849,6 +1944,11 @@ def main():
         default="/sp/swarm/config.yaml",
         help="Path to swarm config (default: /sp/swarm/config.yaml)",
     )
+    swarm_db_join_addresses_parser.add_argument(
+        "--vm-mode-file",
+        default=SWARM_VM_MODE_FILE,
+        help=f"Path to the vm-mode written by pki-vm-mode.service (default: {SWARM_VM_MODE_FILE})",
+    )
 
     get_vm_mode_parser = subparsers.add_parser(
         "get-vm-mode",
@@ -1902,7 +2002,9 @@ def main():
         return run_configure_sync_client(Path(args.config), Path(args.output))
 
     if args.command == "swarm-db-join-addresses":
-        return run_swarm_db_join_addresses(Path(args.config))
+        return run_swarm_db_join_addresses(
+            Path(args.config), Path(args.vm_mode_file)
+        )
 
     if args.command == "get-vm-mode":
         return run_get_vm_mode(Path(args.config), Path(args.output))
