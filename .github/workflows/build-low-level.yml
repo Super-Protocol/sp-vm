@@ -11,6 +11,14 @@ on:
           - self-hosted
           - sp-vm-runner-2
           - ubuntu-latest
+      apt-fallback:
+        type: choice
+        description: Optional fallback for the pinned Ubuntu snapshot
+        default: runner
+        options:
+          - runner
+          - auto
+          - none
 
 permissions:
   contents: write
@@ -65,13 +73,16 @@ jobs:
           fi
 
       - name: Build low-level components
+        env:
+          APT_FALLBACK: ${{ inputs.apt-fallback }}
         run: |
-          docker buildx build \
-            --builder sp-vm-builder \
-            --file src/Dockerfile.low-level \
-            --target low_level_export \
-            --output type=local,dest=./out \
-            src
+          mirror_args=()
+          if [[ "$APT_FALLBACK" == auto ]]; then
+            mirror_args+=(--auto-mirror)
+          elif [[ "$APT_FALLBACK" == runner && -d /srv/sp-runners/apt-snapshot ]]; then
+            mirror_args+=(--mirror /srv/sp-runners/apt-snapshot)
+          fi
+          python3 scripts/build_low_level.py --builder sp-vm-builder --output-dir out "${mirror_args[@]}"
 
       - name: Verify artifacts
         working-directory: out
