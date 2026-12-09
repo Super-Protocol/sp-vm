@@ -22,7 +22,7 @@ trap 'rm -rf "$test_root"' EXIT
 export UBUNTU_SNAPSHOT_ID="20260714T000000Z"
 export UBUNTU_SNAPSHOT_PROBE_PATH="pool/main/a/adduser/adduser_3.137ubuntu1_all.deb"
 export SNAPSHOT_PROBE_FETCHER="$test_root/apt-helper"
-index_url="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/dists/noble/Release"
+index_url="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/dists/noble/InRelease"
 pool_url="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/${UBUNTU_SNAPSHOT_PROBE_PATH}"
 
 failures=0
@@ -93,11 +93,11 @@ $(cat "$test_root/stderr")"
 # A 500 and a 502 on the index are the two statuses the outage actually
 # served. Both must name the status and the url, because that line is the
 # whole diagnosis a release engineer gets.
-make_fetcher "dists/noble/Release" 'E: Failed to fetch @URL@  500  Internal Server Error [IP: 185.125.189.69 443]
+make_fetcher "dists/noble/InRelease" 'E: Failed to fetch @URL@  500  Internal Server Error [IP: 185.125.189.69 443]
 E: Download Failed'
 expect_unavailable "index 500" 500 "$index_url"
 
-make_fetcher "dists/noble/Release" 'E: Failed to fetch @URL@  502  Bad Gateway [IP: 185.125.189.69 443]
+make_fetcher "dists/noble/InRelease" 'E: Failed to fetch @URL@  502  Bad Gateway [IP: 185.125.189.69 443]
 E: Download Failed'
 expect_unavailable "index 502" 502 "$index_url"
 
@@ -107,13 +107,13 @@ make_fetcher "adduser" 'E: Failed to fetch @URL@  502  Bad Gateway [IP: 185.125.
 E: Download Failed'
 expect_unavailable "pool 502" 502 "$pool_url"
 
-make_fetcher "dists/noble/Release" 'E: Failed to fetch @URL@  Connection timed out [IP: 185.125.189.69 443]
+make_fetcher "dists/noble/InRelease" 'E: Failed to fetch @URL@  Connection timed out [IP: 185.125.189.69 443]
 E: Download Failed'
 expect_unavailable "reported timeout" timeout "$index_url"
 
 # A service that accepts the connection and then answers nothing is the one
 # failure mode no status code describes. The hard timeout has to end it.
-make_fetcher "dists/noble/Release" "" hang
+make_fetcher "dists/noble/InRelease" "" hang
 started="$SECONDS"
 SNAPSHOT_PROBE_TIMEOUT=1 expect_unavailable "hung service" timeout "$index_url"
 elapsed=$((SECONDS - started))
@@ -121,7 +121,7 @@ if (( elapsed > 30 )); then
     fail "hung service: the probe took ${elapsed}s, which defeats its purpose"
 fi
 
-make_fetcher "dists/noble/Release" 'E: Failed to fetch @URL@  Could not connect to snapshot.ubuntu.com:443 (0.0.0.0), connection refused
+make_fetcher "dists/noble/InRelease" 'E: Failed to fetch @URL@  Could not connect to snapshot.ubuntu.com:443 (0.0.0.0), connection refused
 E: Download Failed'
 expect_unavailable "connection refused" "connection error" "$index_url"
 
@@ -138,7 +138,7 @@ fi
 
 # The index path does not depend on the pin, so a 404 there means the snapshot
 # id itself does not exist. That has to fail.
-make_fetcher "dists/noble/Release" 'E: Failed to fetch @URL@  404  Not Found [IP: 185.125.189.69 443]
+make_fetcher "dists/noble/InRelease" 'E: Failed to fetch @URL@  404  Not Found [IP: 185.125.189.69 443]
 E: Download Failed'
 expect_unavailable "index 404" 404 "$index_url"
 
@@ -155,10 +155,10 @@ fi
 
 # A VERSION_CODENAME other than the default has to reach the index url, so the
 # probe follows a suite bump instead of silently checking noble forever.
-make_fetcher "dists/plucky/Release" 'E: Failed to fetch @URL@  503  Service Unavailable [IP: 185.125.189.69 443]
+make_fetcher "dists/plucky/InRelease" 'E: Failed to fetch @URL@  503  Service Unavailable [IP: 185.125.189.69 443]
 E: Download Failed'
 VERSION_CODENAME=plucky expect_unavailable "codename override" 503 \
-    "https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/dists/plucky/Release"
+    "https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/dists/plucky/InRelease"
 
 if (( failures > 0 )); then
     echo "snapshot_preflight.sh: $failures case(s) failed" >&2

@@ -56,6 +56,24 @@ docker buildx build \
 (cd low-level-out && sha256sum --check SHA256SUMS)
 ```
 
+For an optional fallback, run the low-level build with Python 3.11+ and Docker
+Buildx:
+
+```bash
+python3 scripts/build_low_level.py --mirror /path/to/apt-mirror
+# Or populate a verified local mirror on demand (requires curl with HTTP/2).
+python3 scripts/build_low_level.py --auto-mirror
+```
+
+Both modes try the official pinned snapshot first. The directory passed to
+`--mirror` must contain the snapshot ID as a subdirectory. With
+`--auto-mirror`, the build only downloads the packages selected by APT for
+the low-level tools. It caches the signed indexes and verified packages
+under `${XDG_CACHE_HOME:-$HOME/.cache}/sp-vm/apt-mirror`. Use `--cache-dir`
+to choose a different location. The GitHub workflow's `apt-fallback` input
+selects the mirror provisioned on the runner, automatic creation, or Canonical
+alone.
+
 The `Build low-level components` workflow publishes the complete output as an
 Actions artifact and as individual assets of a prerelease named
 `sp-vm-low-level-v<github.run_number>`. The main Dockerfile pins both a release

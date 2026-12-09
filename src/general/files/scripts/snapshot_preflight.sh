@@ -10,7 +10,7 @@
 # run 47145212249. This probe turns both into seconds.
 #
 # Two requests, because the two outages did not look alike:
-#   - dists/<codename>/Release — the index. Run 47145212249 died here.
+#   - dists/<codename>/InRelease — the signed index APT requests first.
 #   - one pool object — a package. In run 47353917930 the indices were served
 #     normally and only pool/*.deb 502'd, so an index-only probe would have
 #     passed and the build would still have lost 13 minutes.
@@ -121,5 +121,5 @@ if [[ ! -x "$PROBE_FETCHER" ]]; then
     exit 1
 fi
 
-probe_url index "${SNAPSHOT_BASE}/dists/${SNAPSHOT_CODENAME}/Release"
+probe_url index "${SNAPSHOT_BASE}/dists/${SNAPSHOT_CODENAME}/InRelease"
 probe_url pool "${SNAPSHOT_BASE}/${UBUNTU_SNAPSHOT_PROBE_PATH}"

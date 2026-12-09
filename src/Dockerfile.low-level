@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1-labs@sha256:7d49dad25a050e14338ba7028b0460243f9d911dedc160a8fe20c34738fef3af
 
+FROM scratch AS apt_snapshot_mirror
+
 FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS low_level_builder_base
 
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
@@ -13,63 +15,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     TZ=UTC
 
-COPY general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
-RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
-    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
-    && printf '%s\n' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble main universe' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble-updates main universe' \
-        'deb http://security.ubuntu.com/ubuntu/ noble-security main universe' \
-        > /etc/apt/sources.list \
-    && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\n' \
-        "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
-    && printf 'Acquire::https::Verify-Peer "false";\n' > /etc/apt/apt.conf.d/00snapshot-ca-bootstrap \
-    && SNAPSHOT_PROBE_INSECURE_TLS=1 /buildroot/files/scripts/snapshot_preflight.sh \
-    && apt-get update $snapshot_apt_options \
-    && apt-get install $snapshot_apt_options -y --no-install-recommends ca-certificates \
-    && rm /etc/apt/apt.conf.d/00snapshot-ca-bootstrap \
-    && rm -rf /var/lib/apt/lists/* \
-    && apt-get update $snapshot_apt_options \
-    && apt-get install $snapshot_apt_options -y --no-install-recommends \
-        autoconf \
-        automake \
-        autopoint \
-        bc \
-        bison \
-        build-essential \
-        cpio \
-        curl \
-        debhelper \
-        dpkg-dev \
-        elfutils \
-        flex \
-        gcc \
-        gettext \
-        git \
-        iasl \
-        kmod \
-        libaio-dev \
-        libblkid-dev \
-        libelf-dev \
-        libgcrypt20-dev \
-        libjson-c-dev \
-        libpopt-dev \
-        libseccomp-dev \
-        libssl-dev \
-        libtool \
-        lsb-release \
-        make \
-        nasm \
-        pkg-config \
-        python-is-python3 \
-        quilt \
-        rpm2cpio \
-        rsync \
-        uuid-dev \
-        wget \
-        zlib1g-dev \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+COPY general/files/scripts/snapshot_preflight.sh general/files/scripts/install_low_level_dependencies.sh general/files/configs/low-level-packages.txt /buildroot/files/scripts/
+RUN --mount=type=bind,from=apt_snapshot_mirror,target=/opt/spvm-apt-mirror \
+    bash /buildroot/files/scripts/install_low_level_dependencies.sh
 
 ### initramfs: BusyBox
 FROM low_level_builder_base AS busybox_builder
