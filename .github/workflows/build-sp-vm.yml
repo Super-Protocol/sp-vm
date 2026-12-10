@@ -6,7 +6,9 @@ on:
         required: true
         type: choice
         description: github runner for build
+        default: sp-runners
         options:
+          - sp-runners
           - self-hosted
           - sp-vm-runner-2
           - ubuntu-latest
