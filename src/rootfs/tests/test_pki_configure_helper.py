@@ -366,6 +366,11 @@ class ReadNvtrustTest(unittest.TestCase):
             },
         })
         self.assertEqual(rendered["pki_authority"]["attestationMode"], "offline")
+        self.assertEqual(
+            rendered["pki_authority"]["pccsUrl"],
+            "https://pccs.example/sgx/certification/v4/",
+        )
+        self.assertNotIn("pccsUrl", helper.build_sync_client_pki_authority(config())["pki_authority"])
 
     def test_sync_client_records_attestation_mode_on_the_discovery_path(self):
         rendered = helper.build_sync_client_pki_authority({
@@ -379,6 +384,10 @@ class ReadNvtrustTest(unittest.TestCase):
             },
         })
         self.assertEqual(rendered["pki_authority"]["attestationMode"], "offline")
+        self.assertEqual(
+            rendered["pki_authority"]["pccsUrl"],
+            "https://pccs.example/sgx/certification/v4/",
+        )
         self.assertEqual(rendered["pki_authority"]["caDiscovery"], "peers")
 
     def test_get_vm_mode_rejects_malformed_nvtrust_before_writing_the_mode(self):
@@ -447,6 +456,7 @@ class ReadAttestationTest(unittest.TestCase):
             {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/sgx/certification/v4/"}},
             {"mode": "offline", "tdx": {"pccsUrl": "http://pccs.example/", "pccsCaPem": CA_PEM}},
             {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/", "pccsCaPem": "nope"}},
+            {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/other", "pccsCaPem": CA_PEM}},
         ):
             with self.subTest(section=section):
                 with self.assertRaises(ValueError):
@@ -465,6 +475,21 @@ class ReadAttestationTest(unittest.TestCase):
         self.assertEqual(rendered["mode"], "offline")
         self.assertEqual(rendered["pccsUrl"], "https://pccs.example/sgx/certification/v4/")
         self.assertTrue(rendered["pccsCaPem"].endswith("\n"))
+
+    def test_offline_origin_is_stored_as_the_certification_url(self):
+        rendered = helper.read_attestation({
+            "attestation": {
+                "mode": "offline",
+                "tdx": {
+                    "pccsUrl": "https://pccs.example:8081",
+                    "pccsCaPem": CA_PEM,
+                },
+            }
+        })
+        self.assertEqual(
+            rendered["pccsUrl"],
+            "https://pccs.example:8081/sgx/certification/v4/",
+        )
 
     def test_unknown_key_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -613,6 +638,11 @@ class ReadAttestationTest(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("${bundle}:/etc/ssl/certs/ca-certificates.crt:ro", runner)
+        sync = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-sync.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("/etc/swarm/pccs-site-ca.pem", sync)
+        self.assertIn('export NODE_EXTRA_CA_CERTS="$site_ca"', sync)
 
 
 # --- SUP-981: the self-assembly gate ----------------------------------------

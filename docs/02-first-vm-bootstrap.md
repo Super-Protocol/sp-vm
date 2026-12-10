@@ -53,9 +53,17 @@ attestation:
 ```
 
 `online` keeps the in-guest PCCS and ignores `attestation.tdx`. `offline`
-requires both `pccsUrl` and `pccsCaPem`. `tdx-collateral.service` rewrites
-`/etc/sgx_default_qcnl.conf` to that URL, trusts the given CA, and does not
-start `pccs.service`. There is no fallback to localhost or to Intel.
+requires both `pccsUrl` and `pccsCaPem`. `pccsUrl` may be the site origin
+(`https://pccs.site.internal:8081`) or the certification URL above. The guest
+stores `https://<origin>/sgx/certification/v4/` in QCNL and in the sync-client
+config. `tdx-collateral.service` rewrites `/etc/sgx_default_qcnl.conf` to that
+URL, trusts the given CA for QPL, and does not start `pccs.service`. There is
+no fallback to localhost or to Intel.
+
+A joining node verifies the root with `pki-sync-client`. That process passes
+the same certification URL to `attestation-wasm` and trusts `pccsCaPem`
+through `NODE_EXTRA_CA_CERTS`. The verifier uses Node's CA store, not the QPL
+bundle.
 
 Before either PKI unit starts, `get-vm-mode` runs
 `pki-cert-generator get-attestation-type` when the mode is `offline`. The only

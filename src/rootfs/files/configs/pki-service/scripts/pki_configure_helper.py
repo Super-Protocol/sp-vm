@@ -5,6 +5,7 @@ import concurrent.futures
 import ipaddress
 import json
 import os
+import re
 import secrets
 import statistics
 import subprocess
@@ -1507,7 +1508,7 @@ def build_sync_client_pki_authority(config_data: dict) -> dict:
                 swarm_db, pki_authority
             )
         }
-        rendered["pki_authority"]["attestationMode"] = read_attestation(config_data)["mode"]
+        apply_sync_client_attestation(rendered["pki_authority"], config_data)
         nvtrust = read_nvtrust(config_data)
         if nvtrust is not None:
             rendered["nvtrust"] = nvtrust_for_sync_client(nvtrust)
@@ -1541,7 +1542,7 @@ def build_sync_client_pki_authority(config_data: dict) -> dict:
 
     rendered_pki_authority = dict(pki_authority)
     rendered_pki_authority["servers"] = merged_servers
-    rendered_pki_authority["attestationMode"] = read_attestation(config_data)["mode"]
+    apply_sync_client_attestation(rendered_pki_authority, config_data)
     rendered = {"pki_authority": rendered_pki_authority}
     nvtrust = read_nvtrust(config_data)
     if nvtrust is not None:
@@ -1553,6 +1554,32 @@ _ATTESTATION_MODES = ("online", "offline")
 _OFFLINE_CPU_TYPE = "tdx"
 _LOCAL_PCCS_URL = "https://localhost:8081/sgx/certification/v4/"
 _PCCS_CA_PATH = "/etc/swarm/pccs-site-ca.pem"
+# Same shape as sp-vm-tools normalize_remote_pccs_url: an origin, or a
+# certification URL whose suffix must not be appended a second time.
+_PCCS_URL_RE = re.compile(r"^(https://[^/]+)(/sgx/certification/v[0-9]+.*)?$")
+
+
+def normalize_pccs_url(url: str) -> str:
+    """Return the certification URL QCNL and attestation-wasm both request."""
+    match = _PCCS_URL_RE.fullmatch(url.rstrip("/"))
+    if not match:
+        raise ValueError(
+            "Invalid config: attestation.tdx.pccsUrl must be an https origin "
+            "or a .../sgx/certification/vN URL"
+        )
+    return match.group(1) + "/sgx/certification/v4/"
+
+
+def apply_sync_client_attestation(rendered_pki_authority: dict, config_data: dict) -> None:
+    """Record the mode, and the site URL a joiner's attestation-wasm must use.
+
+    The sync client fetches TDX collateral itself. QCNL does not apply to it,
+    so an offline config that only sets attestationMode still calls Intel PCS.
+    """
+    attestation = read_attestation(config_data)
+    rendered_pki_authority["attestationMode"] = attestation["mode"]
+    if attestation["mode"] == "offline":
+        rendered_pki_authority["pccsUrl"] = attestation["pccsUrl"]
 
 
 def read_attestation(config_data: dict) -> dict:
@@ -1592,10 +1619,11 @@ def read_attestation(config_data: dict) -> dict:
     pccs_url = tdx.get("pccsUrl")
     if isinstance(pccs_url, str):
         pccs_url = pccs_url.strip()
-    if not isinstance(pccs_url, str) or not pccs_url.startswith("https://"):
+    if not isinstance(pccs_url, str):
         raise ValueError(
             "Invalid config: attestation.tdx.pccsUrl must be an https URL"
         )
+    pccs_url = normalize_pccs_url(pccs_url)
 
     pccs_ca = tdx.get("pccsCaPem")
     if isinstance(pccs_ca, str):

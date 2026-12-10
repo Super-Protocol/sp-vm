@@ -67,7 +67,9 @@ AUTH_SERVICE_IMAGE_DIGEST="${AUTH_SERVICE_IMAGE_DIGEST:-sha256:85e141cc0459a2fb0
 # the one swarm-cloud component in a PUBLIC ghcr package
 # (ghcr.io/super-protocol/tee-pki-authority-service, anonymous pull 200), and
 # it is not under ghcr.io/super-protocol/swarm-cloud at all.
-BAKED_PKI_AUTHORITY_VERSION="${BAKED_PKI_AUTHORITY_VERSION:-v5.1.0}"
+# v5.1.0 has no attestationMode field. The sync client always sends one, and
+# that image rejects the challenge. v5.3.1 is the image that checks the mode.
+BAKED_PKI_AUTHORITY_VERSION="${BAKED_PKI_AUTHORITY_VERSION:-v5.3.1}"
 
 RELEASE_ASSETS="$(cat <<RECORDS
 Super-Protocol/swarm-db ${SWARM_DB_RELEASE} ${SWARM_DB_ASSET} ${SWARM_DB_ASSET_SHA256}

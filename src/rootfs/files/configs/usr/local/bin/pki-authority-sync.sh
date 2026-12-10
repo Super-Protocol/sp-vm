@@ -593,6 +593,15 @@ fi
 
 log "attempt ${attempt}: syncing with authority [${servers_oneline:-none configured}], bounded to ${attempt_timeout}s"
 
+# attestation-wasm fetches TDX collateral with Node fetch. That uses Node's
+# CA store, not the QPL bundle mounted for pki-cert-init and the authority
+# container. Online has no site CA file, and an unset variable keeps the
+# warning Node prints for a missing NODE_EXTRA_CA_CERTS path off the boot log.
+site_ca="${SP_PKI_SYNC_PCCS_CA:-/etc/swarm/pccs-site-ca.pem}"
+if [[ -s "$site_ca" ]]; then
+    export NODE_EXTRA_CA_CERTS="$site_ca"
+fi
+
 started=$SECONDS
 "$timeout_cmd" --kill-after=10s "${attempt_timeout}s" \
     "$node_bin" "$sync_client" sync \
