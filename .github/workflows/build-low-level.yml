@@ -8,8 +8,8 @@ on:
         type: choice
         description: GitHub runner for build
         options:
-          - self-hosted
           - sp-vm-runner-2
+          - self-hosted
           - ubuntu-latest
       apt-fallback:
         type: choice
