@@ -6,32 +6,10 @@ FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d31
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
 ARG UBUNTU_SNAPSHOT_PROBE_PATH=pool/main/a/adduser/adduser_3.137ubuntu1_all.deb
 ARG SOURCE_DATE_EPOCH=1783987200
-ADD general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
-RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
-    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
-    && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
-    && printf '%s\n' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble main universe' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble-updates main universe' \
-        'deb http://security.ubuntu.com/ubuntu/ noble-security main universe' \
-        > /etc/apt/sources.list \
-    && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
-        "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
-    && /buildroot/files/scripts/snapshot_preflight.sh \
-    && attempt=1 \
-    && until apt-get update $snapshot_apt_options -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 3 ]; then exit 1; fi; \
-        echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
-        attempt=$((attempt + 1)); \
-        sleep 15; \
-    done \
-    && DEBIAN_FRONTEND=noninteractive apt-get install $snapshot_apt_options \
-        -y --no-install-recommends \
-        wget gcc make build-essential debootstrap gettext \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+ARG APT_SNAPSHOT_MIRROR
+COPY general/files/scripts/snapshot_preflight.sh general/files/scripts/snapshot_sources.sh /buildroot/files/scripts/
+RUN bash -euc 'source /buildroot/files/scripts/snapshot_sources.sh; install_snapshot_build_tools "$@"' -- \
+    wget gcc make build-essential debootstrap gettext
 
 ARG PROVIDER_CONFIG_DST=/sp
 ARG VERSION_CODENAME=noble
@@ -132,7 +110,7 @@ RUN set -eu; \
 # Both override paths are re-verified against the same pins.
 FROM rootfs_base AS swarm_private_release_download
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get update \
+RUN apt-get -o APT::Update::Error-Mode=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -157,7 +135,7 @@ RUN bash /buildroot/files/scripts/validate_private_releases.sh
 # assets were already fetched and verified by then.
 FROM rootfs_base AS skopeo_base
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get update \
+RUN apt-get -o APT::Update::Error-Mode=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends skopeo \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -625,10 +603,18 @@ COPY --from=rootfs_artifact /output/rootfs-artifacts/ /
 ### End logical rootfs reproducibility export ###
 
 ### Start image ###
-FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS image_builder
+FROM ubuntu:noble-20250714@sha256:a08e551cb33850e4740772b38217fc1796a66da2506d312abe51acda354ff061 AS image_builder_tools
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UBUNTU_SNAPSHOT_ID=20260714T000000Z
 ARG UBUNTU_SNAPSHOT_PROBE_PATH=pool/main/a/adduser/adduser_3.137ubuntu1_all.deb
+ARG APT_SNAPSHOT_MIRROR
+COPY general/files/scripts/snapshot_preflight.sh general/files/scripts/snapshot_sources.sh /buildroot/files/scripts/
+RUN bash -euc 'source /buildroot/files/scripts/snapshot_sources.sh; install_snapshot_build_tools "$@"' -- \
+    cryptsetup-bin dosfstools e2fsprogs faketime gdisk gettext-base \
+    grub-pc-bin grub-efi-amd64-bin grub2-common kpartx mtools util-linux \
+    zstd
+
+FROM image_builder_tools AS image_builder
 ARG SOURCE_DATE_EPOCH=1783987200
 ARG ROOTFS_UUID=9d8ae77c-0f99-4b4c-a919-0de57b426ced
 ARG ROOTFS_DIR_HASH_SEED=7ebf1975-28bf-544d-948f-5bb483eff52e
@@ -643,35 +629,6 @@ ARG BIOS_PART_GUID=f4958893-2686-4bca-8251-1499197a2774
 ARG ESP_PART_GUID=58f79298-702d-4a8b-b53c-73a76da19e77
 ARG ROOTFS_PART_GUID=ec6a4d3f-0f19-47df-9c1f-8f221bbf175b
 ARG ROOTFS_HASH_PART_GUID=672b89b6-76c3-45a5-af55-0a401f2d5a6f
-ADD general/files/scripts/snapshot_preflight.sh /buildroot/files/scripts/
-RUN snapshot_apt_options='-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20' \
-    && rm -f /etc/apt/sources.list.d/ubuntu.sources \
-    && printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' > /etc/apt/sources.list \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
-    && printf '%s\n' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble main universe' \
-        'deb http://archive.ubuntu.com/ubuntu/ noble-updates main universe' \
-        'deb http://security.ubuntu.com/ubuntu/ noble-security main universe' \
-        > /etc/apt/sources.list \
-    && printf 'APT::Snapshot "%s";\nAPT::Get::Always-Include-Phased-Updates "true";\nAcquire::Languages "none";\nAcquire::Retries "12";\n' \
-        "$UBUNTU_SNAPSHOT_ID" > /etc/apt/apt.conf.d/50snapshot \
-    && rm -rf /var/lib/apt/lists/* \
-    && /buildroot/files/scripts/snapshot_preflight.sh \
-    && attempt=1 \
-    && until apt-get update $snapshot_apt_options -o APT::Update::Error-Mode=any; do \
-        if [ "$attempt" -ge 3 ]; then exit 1; fi; \
-        echo "apt-get update failed (attempt ${attempt}), retrying in 15s"; \
-        attempt=$((attempt + 1)); \
-        sleep 15; \
-    done \
-    && apt-get install $snapshot_apt_options -y --no-install-recommends \
-        cryptsetup-bin dosfstools e2fsprogs faketime gdisk gettext-base \
-        grub-pc-bin grub-efi-amd64-bin grub2-common kpartx mtools util-linux \
-        zstd \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
 ARG OUTPUTROOT=/output
 ARG OUTPUTDIR=${OUTPUTROOT}/rootfs
 
