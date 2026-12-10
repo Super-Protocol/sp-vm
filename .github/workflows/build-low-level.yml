@@ -33,6 +33,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Test the Ubuntu snapshot helper
+        run: python3 -m unittest discover -s src/rootfs/tests -p test_build_low_level.py -v
+
       - name: Ensure release does not exist
         uses: actions/github-script@v7
         with:
