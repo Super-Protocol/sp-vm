@@ -8,9 +8,17 @@ on:
         type: choice
         description: GitHub runner for build
         options:
-          - self-hosted
           - sp-vm-runner-2
+          - self-hosted
           - ubuntu-latest
+      apt-fallback:
+        type: choice
+        description: Optional fallback for the pinned Ubuntu snapshot
+        default: runner
+        options:
+          - runner
+          - auto
+          - none
 
 permissions:
   contents: write
@@ -24,6 +32,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Test the Ubuntu snapshot helper
+        run: python3 -m unittest discover -s src/rootfs/tests -p test_build_low_level.py -v
 
       - name: Ensure release does not exist
         uses: actions/github-script@v7
@@ -65,13 +81,16 @@ jobs:
           fi
 
       - name: Build low-level components
+        env:
+          APT_FALLBACK: ${{ inputs.apt-fallback }}
         run: |
-          docker buildx build \
-            --builder sp-vm-builder \
-            --file src/Dockerfile.low-level \
-            --target low_level_export \
-            --output type=local,dest=./out \
-            src
+          mirror_args=()
+          if [[ "$APT_FALLBACK" == auto ]]; then
+            mirror_args+=(--auto-mirror)
+          elif [[ "$APT_FALLBACK" == runner && -d /srv/sp-runners/apt-snapshot ]]; then
+            mirror_args+=(--mirror /srv/sp-runners/apt-snapshot)
+          fi
+          python3 scripts/build_low_level.py --builder sp-vm-builder --output-dir out "${mirror_args[@]}"
 
       - name: Verify artifacts
         working-directory: out
