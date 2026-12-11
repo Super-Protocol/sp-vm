@@ -4,8 +4,8 @@
   "private": true,
   "description": "Deployment-only dependency graph for PKI components shipped in sp-vm",
   "dependencies": {
-    "@super-protocol/pki-cert-generator": "5.3.0",
-    "@super-protocol/pki-sync-client": "5.3.0",
+    "@super-protocol/pki-cert-generator": "5.3.2",
+    "@super-protocol/pki-sync-client": "5.3.2",
     "@super-protocol/pki-vm-measurements": "1.2.1"
   }
 }
