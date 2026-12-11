@@ -12,13 +12,9 @@ BUILDROOT="/buildroot";
 
 # init loggggging;
 source "$BUILDROOT/files/scripts/log.sh";
-source "$BUILDROOT/files/scripts/snapshot_sources.sh";
 
 function cleanup_rootfs() {
     log_info "cleaning up rootfs";
-    if [[ -n "${APT_SNAPSHOT_MIRROR:-}" ]]; then
-        write_snapshot_sources "$OUTPUTDIR" "" "$VERSION_CODENAME";
-    fi
     rm -rf "${OUTPUTDIR}/kernel_deb";
     # best-effort removal of heavy toolchain packages only; keep core dev libs (libc6-dev, linux-libc-dev, etc.)
     # so that OpenResty and other components depending on them continue to work.

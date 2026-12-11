@@ -20,17 +20,14 @@ BASE_PACKAGES="init,openssh-server,netplan.io,curl,htop,open-iscsi,cryptsetup,ca
 # Acquire::Retries - it is part of the image and changing it would move
 # rootfs_hash.txt - so the shortened budget is passed on the command line.
 # Rationale and measurements: SUP-1007.
-snapshot_http_timeout=20;
-[[ -z "${APT_SNAPSHOT_MIRROR:-}" ]] || snapshot_http_timeout=180;
 SNAPSHOT_APT_OPTIONS=(
     -o "Acquire::Retries=3"
-    -o "Acquire::http::Timeout=$snapshot_http_timeout"
+    -o "Acquire::http::Timeout=20"
     -o "Acquire::https::Timeout=20"
 );
 
 # init loggggging;
 source "$BUILDROOT/files/scripts/log.sh";
-source "$BUILDROOT/files/scripts/snapshot_sources.sh";
 
 function validate_reproducibility_inputs() {
     if [[ ! "$UBUNTU_SNAPSHOT_ID" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
@@ -55,7 +52,11 @@ function configure_snapshot_sources() {
     log_info "configuring Ubuntu snapshot $UBUNTU_SNAPSHOT_ID";
 
     rm -f "${OUTPUTDIR}/etc/apt/sources.list.d/ubuntu.sources";
-    write_snapshot_sources "$OUTPUTDIR" "${APT_SNAPSHOT_MIRROR:-}" "$VERSION_CODENAME";
+    cat > "${OUTPUTDIR}/etc/apt/sources.list" <<EOF
+deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main universe
+deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main universe
+deb http://security.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main universe
+EOF
 
     cat > "${OUTPUTDIR}/etc/apt/apt.conf.d/50snapshot" <<EOF
 APT::Snapshot "${UBUNTU_SNAPSHOT_ID}";
@@ -158,18 +159,13 @@ EOF
 # what it contains is not.
 function create_base_system() {
     log_info "creating base system";
+    "$BUILDROOT/files/scripts/snapshot_preflight.sh" || return 1;
     local snapshot_mirror="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT_ID}/";
-    if [[ -n "${APT_SNAPSHOT_MIRROR:-}" ]]; then
-        snapshot_mirror="${APT_SNAPSHOT_MIRROR%/}/${UBUNTU_SNAPSHOT_ID}/";
-    else
-        "$BUILDROOT/files/scripts/snapshot_preflight.sh" || return 1;
-    fi
     local attempt;
     for attempt in 1 2 3 4; do
         if debootstrap \
             "--arch=$TARGET_ARCH" \
             --variant=minbase \
-            --force-check-gpg \
             "--include=$BASE_PACKAGES" \
             --components=main,universe \
             "$VERSION_CODENAME" \
