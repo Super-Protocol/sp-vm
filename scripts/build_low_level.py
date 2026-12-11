@@ -48,20 +48,11 @@ def matches(path, digest):
         return hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
-def package_urls(upstream, path):
-    quoted = quote(path, safe="/")
-    return [f"https://azure.archive.ubuntu.com/ubuntu/{quoted}",
-            f"{upstream}/{quoted}",
-            f"https://archive.ubuntu.com/ubuntu/{quoted}",
-            f"https://security.ubuntu.com/ubuntu/{quoted}",
-            f"https://launchpad.net/ubuntu/+archive/primary/+files/{quote(Path(path).name)}"]
-
-
 def download(urls, path, digest=None, retries=1, snapshot_addresses=()):
     if digest and path.is_file() and matches(path, digest):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    partial = path.with_name(f".{path.name}.partial")
     candidates = [(url, []) for url in urls]
     snapshot_url = next(url for url in urls if url.startswith("https://snapshot.ubuntu.com/"))
     candidates.extend((snapshot_url, ["--resolve", f"snapshot.ubuntu.com:443:{address}"])
@@ -141,7 +132,7 @@ apt-get -o APT::Get::Always-Include-Phased-Updates=true \\
     return paths
 
 
-def package_checksums(mirror, paths=None):
+def package_checksums(mirror, paths):
     checksums = {}
     for suite in POCKETS:
         for index in INDEXES:
@@ -150,7 +141,7 @@ def package_checksums(mirror, paths=None):
                 for line in stream:
                     if line == "\n":
                         path = record.get("Filename")
-                        if path and (paths is None or path in paths):
+                        if path in paths:
                             checksum = record["SHA256"]
                             if checksums.setdefault(path, checksum) != checksum:
                                 raise RuntimeError(f"Conflicting package hashes: {path}")
@@ -158,7 +149,7 @@ def package_checksums(mirror, paths=None):
                     elif line.startswith(("Filename: ", "SHA256: ")):
                         key, value = line.strip().split(": ", 1)
                         record[key] = value
-    if paths is not None and paths - checksums.keys():
+    if paths - checksums.keys():
         raise RuntimeError("Some selected packages are absent from the signed indices")
     return checksums
 
@@ -196,7 +187,12 @@ def create_mirror(destination, snapshot, base_image, packages):
         print(f"Downloading {len(paths)} verified packages for Ubuntu {snapshot}…", flush=True)
 
         def download_package(path):
-            download(package_urls(upstream, path),
+            quoted = quote(path, safe="/")
+            download([f"https://azure.archive.ubuntu.com/ubuntu/{quoted}",
+                      f"{upstream}/{quoted}",
+                      f"https://archive.ubuntu.com/ubuntu/{quoted}",
+                      f"https://security.ubuntu.com/ubuntu/{quoted}",
+                      f"https://launchpad.net/ubuntu/+archive/primary/+files/{quote(Path(path).name)}"],
                      mirror / path, checksums[path], retries=0, snapshot_addresses=addresses)
 
         with ThreadPoolExecutor(max_workers=10) as pool:
