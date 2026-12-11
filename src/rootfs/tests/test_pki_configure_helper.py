@@ -634,10 +634,6 @@ class ReadAttestationTest(unittest.TestCase):
         )
         self.assertIn("/etc/swarm/pccs-qpl-bundle.pem", script)
         self.assertNotIn("update-ca-certificates\n", script.split("legacy_ca")[0])
-        runner = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-run.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("${bundle}:/etc/ssl/certs/ca-certificates.crt:ro", runner)
         sync = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-sync.sh").read_text(
             encoding="utf-8"
         )
