@@ -2,8 +2,8 @@
 
 # Fail a build fast when the pinned Ubuntu snapshot service cannot serve it.
 #
-# Every stage that installs packages does so from one immutable, unmirrored
-# Canonical service: https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT_ID.
+# The primary build fetches from the pinned Canonical snapshot:
+# https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT_ID.
 # When that service 5xxs, apt discovers it the expensive way — Acquire::Retries
 # applies per object, so one apt-get install burnt 788 s before reporting the
 # 502 that killed run 47353917930, and the apt-get update loop burnt 1480 s in

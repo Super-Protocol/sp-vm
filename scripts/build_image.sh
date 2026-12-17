@@ -73,8 +73,14 @@ else
   docker buildx use insecure-builder
 fi
 
-docker buildx build \
+mirror_args=()
+if [[ -n "${SP_VM_APT_SNAPSHOT_SEED:-}" ]]; then
+  mirror_args+=(--seed-mirror "$SP_VM_APT_SNAPSHOT_SEED")
+fi
+
+python3 scripts/build_with_snapshot_fallback.py "${mirror_args[@]}" -- docker buildx build \
   -t sp-vm \
+  --progress plain \
   --platform linux/amd64 \
   --allow security.insecure \
   --build-context swarm_db_schema="$(pwd)/swarm-db-schema" \
@@ -83,5 +89,5 @@ docker buildx build \
   --build-arg SP_VM_BUILD_TYPE=debug \
   --build-arg SP_VM_IMAGE_VERSION=local-schema-test \
   --build-arg S3_BUCKET=local \
-  src \
-  --output type=local,dest=./out
+  --output type=local,dest=./out \
+  src
