@@ -5,6 +5,7 @@ import concurrent.futures
 import ipaddress
 import json
 import os
+import re
 import secrets
 import statistics
 import subprocess
@@ -1507,6 +1508,7 @@ def build_sync_client_pki_authority(config_data: dict) -> dict:
                 swarm_db, pki_authority
             )
         }
+        apply_sync_client_attestation(rendered["pki_authority"], config_data)
         nvtrust = read_nvtrust(config_data)
         if nvtrust is not None:
             rendered["nvtrust"] = nvtrust_for_sync_client(nvtrust)
@@ -1540,11 +1542,167 @@ def build_sync_client_pki_authority(config_data: dict) -> dict:
 
     rendered_pki_authority = dict(pki_authority)
     rendered_pki_authority["servers"] = merged_servers
+    apply_sync_client_attestation(rendered_pki_authority, config_data)
     rendered = {"pki_authority": rendered_pki_authority}
     nvtrust = read_nvtrust(config_data)
     if nvtrust is not None:
         rendered["nvtrust"] = nvtrust_for_sync_client(nvtrust)
     return rendered
+
+
+_ATTESTATION_MODES = ("online", "offline")
+_OFFLINE_CPU_TYPE = "tdx"
+_LOCAL_PCCS_URL = "https://localhost:8081/sgx/certification/v4/"
+_PCCS_CA_PATH = "/etc/swarm/pccs-site-ca.pem"
+# Same shape as sp-vm-tools normalize_remote_pccs_url: an origin, or a
+# certification URL whose suffix must not be appended a second time.
+_PCCS_URL_RE = re.compile(r"^(https://[^/]+)(/sgx/certification/v[0-9]+.*)?$")
+
+
+def normalize_pccs_url(url: str) -> str:
+    """Return the certification URL QCNL and attestation-wasm both request."""
+    match = _PCCS_URL_RE.fullmatch(url.rstrip("/"))
+    if not match:
+        raise ValueError(
+            "Invalid config: attestation.tdx.pccsUrl must be an https origin "
+            "or a .../sgx/certification/vN URL"
+        )
+    return match.group(1) + "/sgx/certification/v4/"
+
+
+def apply_sync_client_attestation(rendered_pki_authority: dict, config_data: dict) -> None:
+    """Record the mode, and the site URL a joiner's attestation-wasm must use.
+
+    The sync client fetches TDX collateral itself. QCNL does not apply to it,
+    so an offline config that only sets attestationMode still calls Intel PCS.
+    """
+    attestation = read_attestation(config_data)
+    rendered_pki_authority["attestationMode"] = attestation["mode"]
+    if attestation["mode"] == "offline":
+        rendered_pki_authority["pccsUrl"] = attestation["pccsUrl"]
+
+
+def read_attestation(config_data: dict) -> dict:
+    raw = config_data.get("attestation")
+    if raw is None:
+        return {"mode": "online"}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid config: 'attestation' must be a mapping")
+
+    unknown = sorted(set(raw) - {"mode", "tdx"})
+    if unknown:
+        raise ValueError(
+            "Invalid config: unknown attestation keys: " + ", ".join(unknown)
+        )
+
+    mode = raw.get("mode", "online")
+    if isinstance(mode, str):
+        mode = mode.strip()
+    if mode not in _ATTESTATION_MODES:
+        raise ValueError(
+            "Invalid config: attestation.mode must be 'online' or 'offline'"
+        )
+    if mode == "online":
+        return {"mode": "online"}
+
+    tdx = raw.get("tdx")
+    if not isinstance(tdx, dict):
+        raise ValueError(
+            "Invalid config: attestation.tdx is required when mode is offline"
+        )
+    unknown_tdx = sorted(set(tdx) - {"pccsUrl", "pccsCaPem"})
+    if unknown_tdx:
+        raise ValueError(
+            "Invalid config: unknown attestation.tdx keys: " + ", ".join(unknown_tdx)
+        )
+
+    pccs_url = tdx.get("pccsUrl")
+    if isinstance(pccs_url, str):
+        pccs_url = pccs_url.strip()
+    if not isinstance(pccs_url, str):
+        raise ValueError(
+            "Invalid config: attestation.tdx.pccsUrl must be an https URL"
+        )
+    pccs_url = normalize_pccs_url(pccs_url)
+
+    pccs_ca = tdx.get("pccsCaPem")
+    if isinstance(pccs_ca, str):
+        pccs_ca = pccs_ca.strip()
+    if not isinstance(pccs_ca, str) or "BEGIN CERTIFICATE" not in pccs_ca:
+        raise ValueError(
+            "Invalid config: attestation.tdx.pccsCaPem must be a PEM certificate"
+        )
+    if not pccs_ca.endswith("\n"):
+        pccs_ca += "\n"
+
+    return {"mode": "offline", "pccsUrl": pccs_url, "pccsCaPem": pccs_ca}
+
+
+def render_qcnl(pccs_url: str, use_secure_cert: bool) -> str:
+    payload = {
+        "pccs_url": pccs_url,
+        "use_secure_cert": use_secure_cert,
+        "pccs_api_version": "3.1",
+        "retry_times": 6,
+        "retry_delay": 10,
+        "pck_cache_expire_hours": 168,
+        "verify_collateral_cache_expire_hours": 168,
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def detect_cpu_type(cpu_type_path: Path = Path(SWARM_CPU_TYPE_FILE)) -> str:
+    cpu_type_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "/usr/bin/pki-cert-generator",
+            "get-attestation-type",
+            "--output",
+            str(cpu_type_path),
+        ],
+        check=True,
+    )
+    cpu_type = read_first_line(cpu_type_path)
+    if cpu_type is None:
+        raise ValueError(f"CPU type file is missing or empty: {cpu_type_path}")
+    return cpu_type
+
+
+def enforce_offline_platform(cpu_type_path: Path = Path(SWARM_CPU_TYPE_FILE)) -> None:
+    cpu_type = detect_cpu_type(cpu_type_path)
+    if cpu_type != _OFFLINE_CPU_TYPE:
+        raise ValueError(
+            f"Offline attestation admits only {_OFFLINE_CPU_TYPE}, detected '{cpu_type}'"
+        )
+
+
+def apply_tdx_collateral(
+    config_data: dict,
+    qcnl_path: Path,
+    ca_path: Path,
+    mode_path: Path,
+) -> str:
+    attestation = read_attestation(config_data)
+    mode_path.parent.mkdir(parents=True, exist_ok=True)
+    qcnl_path.parent.mkdir(parents=True, exist_ok=True)
+    # Mode first: a crash while rewriting QCNL must not leave "online" next to
+    # a site URL, which would start the in-guest PCCS.
+    mode_path.write_text(attestation["mode"] + "\n", encoding="utf-8")
+    if attestation["mode"] == "online":
+        qcnl_path.write_text(
+            render_qcnl(_LOCAL_PCCS_URL, False),
+            encoding="utf-8",
+        )
+        if ca_path.exists():
+            ca_path.unlink()
+    else:
+        qcnl_path.write_text(
+            render_qcnl(attestation["pccsUrl"], True),
+            encoding="utf-8",
+        )
+        ca_path.parent.mkdir(parents=True, exist_ok=True)
+        ca_path.write_text(attestation["pccsCaPem"], encoding="utf-8")
+    return attestation["mode"]
 
 
 def run_get_vm_mode(config_path: Path, output_path: Path) -> int:
@@ -1558,8 +1716,11 @@ def run_get_vm_mode(config_path: Path, output_path: Path) -> int:
             raise ValueError("Invalid config: root must be a mapping")
 
         vm_mode = detect_swarm_pki_state(config_data)
-        # Fail here, before pki-cert-init and pki-authority-sync, on a bad nvtrust section.
+        # Fail here, before pki-cert-init and pki-authority-sync, on a bad section.
         read_nvtrust(config_data)
+        attestation = read_attestation(config_data)
+        if attestation["mode"] == "offline":
+            enforce_offline_platform()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(f"{vm_mode}\n", encoding="utf-8")
         log("INFO", f"Detected vm-mode '{vm_mode}' and saved to {output_path}")
@@ -1718,6 +1879,28 @@ def run_swarm_db_join_addresses(
         return 1
 
 
+def run_apply_tdx_collateral(
+    config_path: Path,
+    qcnl_path: Path,
+    ca_path: Path,
+    mode_path: Path,
+) -> int:
+    if not config_path.exists():
+        log("ERROR", f"Config file does not exist: {config_path}")
+        return 1
+    try:
+        config_data = load_swarm_config(config_path)
+        # Reject a non-tdx platform before QCNL or the site CA is written.
+        if read_attestation(config_data)["mode"] == "offline":
+            enforce_offline_platform()
+        mode = apply_tdx_collateral(config_data, qcnl_path, ca_path, mode_path)
+        log("INFO", f"TDX collateral mode '{mode}' written to {qcnl_path}")
+        return 0
+    except Exception as error:
+        log("ERROR", f"Failed to apply TDX collateral: {error}")
+        return 1
+
+
 def generate_swarm_key(swarm_key_path: Path = Path(SWARM_KEY_FILE)) -> None:
     """Generate a 32-byte swarm key once and reuse it on subsequent runs."""
 
@@ -1810,6 +1993,31 @@ def main():
         help="Path to output vm-mode file",
     )
 
+    collateral_parser = subparsers.add_parser(
+        "apply-tdx-collateral",
+        help="Point QCNL at the local PCCS or the configured site PCCS",
+    )
+    collateral_parser.add_argument(
+        "--config",
+        default="/sp/swarm/config.yaml",
+        help="Path to swarm config (default: /sp/swarm/config.yaml)",
+    )
+    collateral_parser.add_argument(
+        "--qcnl",
+        default="/etc/sgx_default_qcnl.conf",
+        help="QCNL config to write",
+    )
+    collateral_parser.add_argument(
+        "--ca",
+        default=_PCCS_CA_PATH,
+        help="Site PCCS CA certificate path",
+    )
+    collateral_parser.add_argument(
+        "--mode-out",
+        default="/etc/swarm/tdx-collateral-mode",
+        help="File that receives online or offline",
+    )
+
     args = parser.parse_args()
 
     if args.command == "configure":
@@ -1828,6 +2036,14 @@ def main():
 
     if args.command == "get-vm-mode":
         return run_get_vm_mode(Path(args.config), Path(args.output))
+
+    if args.command == "apply-tdx-collateral":
+        return run_apply_tdx_collateral(
+            Path(args.config),
+            Path(args.qcnl),
+            Path(args.ca),
+            Path(args.mode_out),
+        )
 
     log("ERROR", f"Unsupported command: {args.command}")
     return 1

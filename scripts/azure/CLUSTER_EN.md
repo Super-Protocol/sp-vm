@@ -115,7 +115,7 @@ tags:                              # component versions the node downloads at st
   swarm_node: "develop"
   sdk: "develop"
   services: "develop"
-  pki_authority: "v5.1.0"
+  pki_authority: "v5.3.2"          # must accept attestationMode; v5.1.0 rejects the field
   swarm_cloud_api: "develop"
   swarm_cloud_ui: "develop"
   auth_service: "develop"
