@@ -68,8 +68,9 @@ class SwarmCliTestCase(unittest.TestCase):
                 " value TEXT, created_ts TEXT, updated_ts TEXT, deleted_ts TEXT)"
             ))
             conn.execute(text(
-                "CREATE TABLE Measurements (id TEXT PRIMARY KEY, type TEXT, node TEXT,"
-                " target_node TEXT, value TEXT, updated_ts TEXT, deleted_ts TEXT)"
+                "CREATE TABLE SealedBackupEvents (id TEXT PRIMARY KEY, node TEXT, kind TEXT,"
+                " swarm_id TEXT, payload_version INTEGER, mrenclave TEXT, custodians TEXT,"
+                " result TEXT, ts TEXT)"
             ))
 
         original = swarm_cli.create_engine_from_env
@@ -209,63 +210,105 @@ class CreateNodePropertiesTest(SwarmCliTestCase):
                 self.assertEqual(code, 1)
 
 
-class CreateMeasurementsTest(SwarmCliTestCase):
-    """SUP-1186: the restore as a timestamped audit row (R10).
+class CreateSealedBackupEventsTest(SwarmCliTestCase):
+    """SUP-1186: the restore as a durable, append-only event (R10).
 
-    The timestamp is part of the id, which is what makes a create-only table on
-    a last-writer-wins store behave as a log: no id is ever written twice, so
-    LWW never fires and a second restore appends instead of overwriting.
+    `NodeProperties` and `Measurements` are both last-writer-wins, so they carry
+    a status and not a history — and "how are cluster keys recovered after a
+    complete shutdown" is not a question a status answers.
+
+    The timestamp is part of the id, which is what makes an append-only log work
+    on a CRDT store with no sequencer: `<node>:<ts>:<kind>` is unique per event,
+    so LWW never fires because no id is ever written twice.
     """
 
     def ids(self):
         with self.engine.connect() as conn:
             return [
                 row[0]
-                for row in conn.execute(self._text("SELECT id FROM Measurements ORDER BY id"))
+                for row in conn.execute(
+                    self._text("SELECT id FROM SealedBackupEvents ORDER BY id")
+                )
             ]
 
-    def test_the_timestamp_is_part_of_the_id(self):
+    def row(self, id_value):
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                self._text("SELECT * FROM SealedBackupEvents WHERE id = :id"),
+                {"id": id_value},
+            ).mappings().first()
+        return None if row is None else dict(row)
+
+    def test_the_id_follows_the_entity_convention(self):
         code, _ = self.run_cli(
-            "create", "Measurements", "--node", "node-1",
-            "--measurement_type", "sealed_backup", "--ts", "1766300000000",
-            "--value", '{"version": 42}',
+            "create", "SealedBackupEvents", "--node", "node-1", "--kind", "restore",
+            "--ts", "1766300000000", "--result", "ok", "--swarm_id", "g-1",
+            "--payload_version", "42", "--custodians", "dev,azure-skr",
+            "--mrenclave", "ab",
         )
         self.assertEqual(code, 0)
-        self.assertEqual(self.ids(), ["node-1:sealed_backup:1766300000000"])
+        row = self.row("node-1:1766300000000:restore")
+        self.assertIsNotNone(row, "the primary key must be '<node>:<ts>:<kind>'")
+        self.assertEqual(row["kind"], "restore")
+        self.assertEqual(row["swarm_id"], "g-1")
+        self.assertEqual(row["payload_version"], 42)
+        self.assertEqual(row["custodians"], "dev,azure-skr")
+        self.assertEqual(row["mrenclave"], "ab")
+        self.assertEqual(row["result"], "ok")
+        self.assertEqual(row["ts"], "1766300000000")
 
     def test_a_second_restore_appends_rather_than_overwriting(self):
         for ts in ("1766300000000", "1766400000000"):
             self.run_cli(
-                "create", "Measurements", "--node", "node-1",
-                "--measurement_type", "sealed_backup", "--ts", ts, "--value", f"at-{ts}",
+                "create", "SealedBackupEvents", "--node", "node-1",
+                "--kind", "restore", "--ts", ts, "--result", f"at-{ts}",
             )
         self.assertEqual(
             self.ids(),
-            ["node-1:sealed_backup:1766300000000", "node-1:sealed_backup:1766400000000"],
+            ["node-1:1766300000000:restore", "node-1:1766400000000:restore"],
         )
 
-    def test_a_self_measurement_targets_itself(self):
+    def test_two_kinds_at_the_same_instant_are_two_rows(self):
+        for kind in ("restore", "unseal"):
+            self.run_cli(
+                "create", "SealedBackupEvents", "--node", "node-1",
+                "--kind", kind, "--ts", "1", "--result", "ok",
+            )
+        self.assertEqual(self.ids(), ["node-1:1:restore", "node-1:1:unseal"])
+
+    def test_the_optional_columns_default_to_null(self):
         self.run_cli(
-            "create", "Measurements", "--node", "node-1",
-            "--measurement_type", "sealed_backup", "--ts", "1", "--value", "v",
+            "create", "SealedBackupEvents", "--node", "n", "--kind", "restore",
+            "--ts", "1", "--result", "failed:custodian unreachable",
         )
-        with self.engine.connect() as conn:
-            row = conn.execute(
-                self._text("SELECT node, target_node, type FROM Measurements")
-            ).mappings().first()
-        self.assertEqual(row["node"], "node-1")
-        self.assertEqual(row["target_node"], "node-1")
-        self.assertEqual(row["type"], "sealed_backup")
+        row = self.row("n:1:restore")
+        self.assertIsNone(row["swarm_id"])
+        self.assertIsNone(row["payload_version"])
+        self.assertIsNone(row["custodians"])
+        self.assertEqual(row["result"], "failed:custodian unreachable")
 
-    def test_node_type_and_value_are_required(self):
+    def test_node_kind_and_result_are_required(self):
         for argv in (
-            ("create", "Measurements", "--measurement_type", "t", "--value", "v"),
-            ("create", "Measurements", "--node", "n", "--value", "v"),
-            ("create", "Measurements", "--node", "n", "--measurement_type", "t"),
+            ("create", "SealedBackupEvents", "--kind", "restore", "--result", "ok"),
+            ("create", "SealedBackupEvents", "--node", "n", "--result", "ok"),
+            ("create", "SealedBackupEvents", "--node", "n", "--kind", "restore"),
         ):
             with self.subTest(argv=argv):
                 code, _ = self.run_cli(*argv)
                 self.assertEqual(code, 1)
+
+    def test_an_unknown_kind_is_rejected(self):
+        code, _ = self.run_cli(
+            "create", "SealedBackupEvents", "--node", "n", "--kind", "rotate",
+            "--result", "ok",
+        )
+        self.assertEqual(code, 2, "argparse rejects a kind outside the entity's four")
+
+    def test_measurements_is_not_a_command(self):
+        # The restore record moved to SealedBackupEvents: a Measurements row
+        # keyed <node>:<type>:<ts> broke that table's node:type:target_node id
+        # convention and duplicated this log.
+        self.assertNotIn("create:Measurements", swarm_cli.COMMANDS)
 
 
 class DispatchTest(unittest.TestCase):
@@ -297,7 +340,11 @@ class DispatchTest(unittest.TestCase):
         with open(RESTORE_ROWS_PATH, encoding="utf-8") as handle:
             script = handle.read()
 
-        issued = set(re.findall(r'swarm_cli"?\s+(create|get)\s+(\w+)', script))
+        # Matched on the `<action> <Entity>` pair rather than on the invocation,
+        # because phase C builds one of its calls as an args array: a pattern
+        # anchored on `"$swarm_cli"` silently stops seeing those. Entity names
+        # are capitalised, which makes the looser pattern precise enough.
+        issued = set(re.findall(r'\b(create|get)\s+([A-Z]\w+)', script))
         # Named rather than only counted: a refactor that stopped matching the
         # pattern would otherwise turn this test into a tautology.
         self.assertEqual(
@@ -306,7 +353,7 @@ class DispatchTest(unittest.TestCase):
                 ("get", "SwarmSecrets"),
                 ("create", "SwarmSecrets"),
                 ("create", "NodeProperties"),
-                ("create", "Measurements"),
+                ("create", "SealedBackupEvents"),
             },
         )
 

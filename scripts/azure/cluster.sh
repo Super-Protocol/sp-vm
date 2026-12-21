@@ -53,6 +53,21 @@ Common:
   --node-timeout <seconds>  How long a node may take to boot and join; default 1800
   --skip-registry           Do not wait for mrEnclave in the trusted registry
 
+Sealed restore (SUP-1186): cluster.sh does not drive a restore itself, but the
+config tool it calls renders one. To bring a swarm back after a full power-off,
+render exactly ONE node's provider_config with
+
+  cluster_config.py render --role restore --restore-swarm-id <global_id> \
+      --restore-config <restore.yaml> ...
+
+where <restore.yaml> carries the payload `store`, the `custodians` and the
+`threshold`. Every other node keeps its ordinary join config and enrols from the
+restored node as usual. The restore role is one-shot: re-rendering that node as
+a join node drops the section, so its next boot is a normal one. Nothing here
+does that automatically — `promote_bootstrap_config` only promotes the node
+tagged `sp-role=bootstrap` — so promoting the restored node is a step the
+operator takes once a second node serves the cluster CA.
+
 Release builds (build-<N>-release): each node's mrEnclave must be in the trusted
 registry (github.com/Super-Protocol/sp-vm, signatures/) before the next node is
 started. The script prints the value and waits, without a timeout, until it

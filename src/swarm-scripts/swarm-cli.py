@@ -531,39 +531,50 @@ def create_node_properties(args: argparse.Namespace, db: dict, engine: Engine) -
   )
 
 
-def create_measurements(args: argparse.Namespace, db: dict, engine: Engine) -> None:
+def create_sealed_backup_events(args: argparse.Namespace, db: dict, engine: Engine) -> None:
   """
-  Append one timestamped measurement row, create-only.
+  Append one sealed-backup event, create-only.
 
-  SUP-1186: the audit half of R10 for a restore. The timestamp is part of the
-  id, so a second restore appends a second row instead of overwriting the first
-  - which is what makes a create-only table on a last-writer-wins store behave
-  as a log. An append-only log is exactly the case LWW handles correctly,
-  because no id is ever written twice.
+  SUP-1186: the audit half of R10. `NodeProperties` and `Measurements` are both
+  last-writer-wins, so they carry a status and not a history - and "how are
+  cluster keys recovered after a complete shutdown" is not a question a status
+  answers. This table is the history.
+
+  The timestamp is part of the id, which is what makes an append-only log work
+  on a CRDT store with no sequencer: `<node>:<ts>:<kind>` is unique per event,
+  so last-writer-wins never fires because no id is ever written twice, and the
+  rows merge across peers in any order.
+
+  Two writers, and this is the one that cannot be the plugin: the restore event
+  happens on a node that has no SwarmDB until phase C creates one, long before
+  any plugin runs.
   """
   node = args.node
-  measurement_type = args.measurement_type
-  value = args.value
+  kind = args.kind
+  result = args.result
 
-  if not node or not measurement_type or value is None:
-    print("Measurements requires --node, --measurement_type and --value.", file=sys.stderr)
+  if not node or not kind or not result:
+    print("SealedBackupEvents requires --node, --kind and --result.", file=sys.stderr)
     sys.exit(1)
 
   now_ms = args.ts or str(int(time.time() * 1000))
-  id_value = f"{node}:{measurement_type}:{now_ms}"
+  # The primary key convention of the entity (libs/swarm-db SealedBackupEvent).
+  id_value = f"{node}:{now_ms}:{kind}"
   insert_row_if_absent(
     engine,
-    "Measurements",
+    "SealedBackupEvents",
     id_value,
     {
-      "type": measurement_type,
       "node": node,
-      # A measurement this node made about itself; the entity requires both.
-      "target_node": args.target_node or node,
-      "value": value,
-      "updated_ts": now_ms,
+      "kind": kind,
+      "swarm_id": args.swarm_id or None,
+      "payload_version": args.payload_version,
+      "mrenclave": args.mrenclave or None,
+      "custodians": args.custodians or None,
+      "result": result,
+      "ts": now_ms,
     },
-    "Measurements",
+    "SealedBackupEvents",
   )
 
 
@@ -714,7 +725,7 @@ COMMANDS = {
   "create:ClusterPolicyPreferenceRules": create_cluster_policy_preference_rules,
   "get:ClusterPolicyPreferenceRules": get_cluster_policy_preference_rules,
   "create:NodeProperties": create_node_properties,
-  "create:Measurements": create_measurements,
+  "create:SealedBackupEvents": create_sealed_backup_events,
 }
 
 
@@ -734,7 +745,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
       "SwarmSecrets",
       "SwarmIdPointer",
       "NodeProperties",
-      "Measurements",
+      "SealedBackupEvents",
     ],
   )
   # Positional optional id (first non-key=value), like the original script
@@ -772,12 +783,17 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
   # SwarmSecrets options
   parser.add_argument("--value")
 
-  # NodeProperties / Measurements options (SUP-1186). --ts is injectable so a
-  # caller can put the same instant in the property value and the row id, and so
-  # a test does not have to race the clock.
+  # NodeProperties / SealedBackupEvents options (SUP-1186). --ts is injectable so
+  # a caller can put the same instant in the property value and the row id, and
+  # so a test does not have to race the clock.
   parser.add_argument("--node")
-  parser.add_argument("--target_node")
   parser.add_argument("--ts")
+  parser.add_argument("--kind", choices=["seal", "unseal", "restore", "advance"])
+  parser.add_argument("--swarm_id")
+  parser.add_argument("--payload_version", type=int)
+  parser.add_argument("--mrenclave")
+  parser.add_argument("--custodians")
+  parser.add_argument("--result")
 
   ns = parser.parse_args(argv)
   # If a positional id was provided, prefer it unless --id was set

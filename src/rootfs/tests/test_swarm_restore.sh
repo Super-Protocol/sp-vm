@@ -307,39 +307,68 @@ restore_script="$bin_dir/swarm-restore.sh"
 
 CERT_STEMS=(root_basic root_lite subroot_device_basic subroot_device_lite subroot_evidence_basic subroot_evidence_lite)
 
-# Stands in for sp-sealed-backup. SP_TEST_UNSEAL_SKIP lists chain stems it
-# "forgets" to write, and SP_TEST_UNSEAL_EXIT is the code it exits with.
+# Stands in for `sp-sealed-backup`, and it mirrors that binary's ACTUAL contract
+# (tee-pki `packages/pki-sealed-backup`, SUP-1185): the row set is a JSON array
+# of `{id, value}` on **stdout** and nothing goes out through a path argument,
+# which is how that package keeps R8. The only file it writes is `--result-out`,
+# which carries no secret.
+#
+# The stub asserts the flags too: a stub that quietly accepts anything is how a
+# cross-repo contract drifts without a test noticing. The real CLI is yargs with
+# `.strict()`, so an unknown flag is a hard error there and has to be one here.
+#
+# SP_TEST_UNSEAL_SKIP lists chain stems it "forgets" to emit, and
+# SP_TEST_UNSEAL_EXIT is the code it exits with.
 write_unseal_stub() {
     local path="$1"
     cat > "$path" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
+die() { echo "stub: $*" >&2; exit 64; }
+
+[[ "${1:-}" == "unseal" ]] || die "expected the 'unseal' subcommand, got '${1:-}'"
+shift
+config="" network_type="" result_out=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --swarm-key-out) key_out="$2"; shift 2 ;;
-        --certs-out) certs_out="$2"; shift 2 ;;
-        --secrets-out) secrets_out="$2"; shift 2 ;;
+        -c | --config) config="$2"; shift 2 ;;
+        --network-type) network_type="$2"; shift 2 ;;
         --result-out) result_out="$2"; shift 2 ;;
-        *) shift ;;
+        --version) shift 2 ;;
+        --allow-unpinned-root) shift ;;
+        *) die "unknown option '$1' (the real CLI is yargs --strict)" ;;
     esac
 done
+[[ -s "$config" ]] || die "-c must name a readable config, got '${config}'"
+case "$network_type" in
+    trusted | untrusted) ;;
+    *) die "--network-type must be trusted or untrusted, got '${network_type}'" ;;
+esac
+[[ -n "$result_out" ]] || die "--result-out is required by the agreed contract"
+
 exit_code="${SP_TEST_UNSEAL_EXIT:-0}"
 if (( exit_code != 0 )); then
     exit "$exit_code"
 fi
-printf 'restored-swarm-key\n' > "$key_out"
-mkdir -p "$certs_out"
-for stem in root_basic root_lite subroot_device_basic subroot_device_lite subroot_evidence_basic subroot_evidence_lite; do
-    skip=0
-    for skipped in ${SP_TEST_UNSEAL_SKIP:-}; do
-        [[ "$stem" == "$skipped" ]] && skip=1
+
+printf '{"swarm_id": "g-1", "version": 42, "result": "ok", "custodians": ["dev"], "mrenclave": "ab"}\n' > "$result_out"
+
+# The row set, exactly as the payload holds it: the `pki_` prefixed chain and
+# swarm key alongside every other swarm secret, with no layout imposed by the
+# tool. Splitting it is sp-vm's job and is what phase A is being tested on.
+{
+    printf '[{"id":"rke2_join_token","value":"token"}'
+    printf ',{"id":"pki_auth_token","value":"auth"}'
+    if [[ " ${SP_TEST_UNSEAL_SKIP:-} " != *" pki_swarm_key "* ]]; then
+        printf ',{"id":"pki_swarm_key","value":"restored-swarm-key"}'
+    fi
+    for stem in root_basic root_lite subroot_device_basic subroot_device_lite subroot_evidence_basic subroot_evidence_lite; do
+        [[ " ${SP_TEST_UNSEAL_SKIP:-} " == *" ${stem} "* ]] && continue
+        printf ',{"id":"pki_%s_cert","value":"-----BEGIN CERTIFICATE-----\\n%s\\n-----END CERTIFICATE-----\\n"}' "$stem" "$stem"
+        printf ',{"id":"pki_%s_key","value":"-----BEGIN PRIVATE KEY-----\\n%s\\n-----END PRIVATE KEY-----\\n"}' "$stem" "$stem"
     done
-    (( skip )) && continue
-    printf -- '-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n' "$stem" > "$certs_out/${stem}_cert.pem"
-    printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$stem" > "$certs_out/${stem}_key.pem"
-done
-printf '{"rke2_join_token": "token", "pki_auth_token": "auth"}\n' > "$secrets_out"
-printf '{"version": 42, "result": "ok", "custodians": ["dev"], "mrenclave": "ab"}\n' > "$result_out"
+    printf ']'
+}
 exit 0
 STUB
     chmod +x "$path"
@@ -354,12 +383,14 @@ run_phase_a() {
     SP_SWARM_RESTORE_RUNTIME_DIR="$root/run" \
     SP_SWARM_RESTORE_KEY_FILE="$root/etc/swarm.key" \
     SP_SWARM_RESTORE_CERTS_DIR="$root/etc/certs" \
+    SP_SWARM_RESTORE_NETWORK_TYPE_FILE="$root/etc/swarm-network-type" \
         bash "$restore_script" >"$root/stdout" 2>"$root/stderr"
 }
 
 setup_phase_a() {
     local root="$1"
     mkdir -p "$root/etc" "$root/run"
+    printf 'untrusted\n' >"$root/etc/swarm-network-type"
     cat > "$root/config.yaml" <<'YAML'
 swarm_db:
   node_name: node-1
@@ -381,18 +412,47 @@ YAML
     write_unseal_stub "$root/sp-sealed-backup"
 }
 
-# Happy path: the sentinel is raised and everything behind it is present.
+# Happy path: the row set on stdout is split into the layout the rest of the boot
+# reads, and the sentinel is raised behind it.
 root="$work/phase-a-ok"; setup_phase_a "$root"
 run_phase_a "$root" || fail "phase A failed on the happy path: $(cat "$root/stderr")"
 [[ -f "$root/run/ok" ]] || fail "phase A did not raise the sentinel"
-[[ -s "$root/etc/swarm.key" ]] || fail "phase A did not leave the restored swarm key"
+[[ "$(cat "$root/etc/swarm.key")" == "restored-swarm-key" ]] \
+    || fail "the pki_swarm_key row must become ${root}/etc/swarm.key verbatim, got '$(cat "$root/etc/swarm.key" 2>/dev/null)'"
 [[ "$(stat -c '%a' "$root/etc/swarm.key")" == "600" ]] \
     || fail "the restored swarm key must be 0600, is $(stat -c '%a' "$root/etc/swarm.key")"
 [[ "$(stat -c '%a' "$root/run/secrets.json")" == "600" ]] \
     || fail "the staged plaintext must be 0600, is $(stat -c '%a' "$root/run/secrets.json")"
 for stem in "${CERT_STEMS[@]}"; do
+    for part in cert key; do
+        grep -q "$stem" "$root/etc/certs/${stem}_${part}.pem" \
+            || fail "pki_${stem}_${part} did not become ${stem}_${part}.pem"
+    done
     [[ "$(stat -c '%a' "$root/etc/certs/${stem}_key.pem")" == "600" ]] \
         || fail "restored private key ${stem}_key.pem must be 0600"
+done
+pass
+
+# The split is the contract: the chain and the swarm key become files, and
+# everything else - and ONLY everything else - is staged for phase C. A chain row
+# that leaked into secrets.json would be written into SwarmSecrets twice, and a
+# swarm secret that landed in the certs directory would be deleted unread by
+# 00-initialize-secrets.sh's rm of that directory.
+staged_ids="$(python3 -I -c "
+import json, sys
+print(' '.join(sorted(json.load(open(sys.argv[1])))))" "$root/run/secrets.json")"
+[[ "$staged_ids" == "pki_auth_token rke2_join_token" ]] \
+    || fail "phase A staged the wrong rows for phase C: [${staged_ids}]"
+pass
+
+# A network type that is not trusted/untrusted must stop the attempt: it is what
+# gates --allow-unpinned-root and the dev custodian inside the tool, so guessing
+# it would be a restore that quietly weakened its own checks.
+for bad in "" "sort-of"; do
+    root="$work/phase-a-net-${bad:-empty}"; setup_phase_a "$root"
+    printf '%s\n' "$bad" >"$root/etc/swarm-network-type"
+    run_phase_a "$root" && fail "phase A must refuse a '${bad:-<empty>}' network type"
+    [[ -f "$root/run/ok" ]] && fail "phase A raised the sentinel with a '${bad:-<empty>}' network type"
 done
 pass
 
@@ -404,15 +464,38 @@ SP_TEST_UNSEAL_EXIT=1 run_phase_a "$root" \
     && fail "phase A raised the sentinel after a failed unseal: pki-cert-init would then generate a chain over a swarm it never restored"
 pass
 
-# The unseal exited 0 having written half the chain. The sentinel means "every
-# file the later phases read is present", which is a property of the file set
-# and not of an exit code - so it must stay down.
+# The unseal exited 0 with a payload that is missing part of the chain. The
+# sentinel means "every file the later phases read is present", which is a
+# property of the row set and not of an exit code - so it must stay down.
 root="$work/phase-a-partial"; setup_phase_a "$root"
 SP_TEST_UNSEAL_SKIP="subroot_device_basic" run_phase_a "$root" \
     && fail "phase A must fail on an incomplete chain even when the unseal exits 0"
 [[ -f "$root/run/ok" ]] && fail "phase A raised the sentinel on an incomplete chain"
 grep -q 'subroot_device_basic_cert.pem' "$root/stderr" \
     || fail "the failure must name the missing files; stderr was: $(cat "$root/stderr")"
+pass
+
+# The same for the swarm key, which is the one row whose absence nothing further
+# down would notice until swarm-db came up on a key no other node holds.
+root="$work/phase-a-nokey"; setup_phase_a "$root"
+SP_TEST_UNSEAL_SKIP="pki_swarm_key" run_phase_a "$root" \
+    && fail "phase A must fail when the payload carries no pki_swarm_key row"
+[[ -f "$root/run/ok" ]] && fail "phase A raised the sentinel with no swarm key"
+grep -q 'pki_swarm_key' "$root/stderr" \
+    || fail "the failure must name the missing row; stderr was: $(cat "$root/stderr")"
+pass
+
+# A chain left behind by an earlier attempt must not fill the gaps in this one.
+# Without the pre-clear, the PEMs below plus this attempt's would pass the
+# completeness check as a mixture of two unseals.
+root="$work/phase-a-leftover"; setup_phase_a "$root"
+mkdir -p "$root/etc/certs"
+for part in cert key; do
+    printf 'stale\n' >"$root/etc/certs/subroot_device_basic_${part}.pem"
+done
+SP_TEST_UNSEAL_SKIP="subroot_device_basic" run_phase_a "$root" \
+    && fail "phase A must not accept a chain completed by a previous attempt's PEMs"
+[[ -f "$root/run/ok" ]] && fail "phase A raised the sentinel on a mixed chain"
 pass
 
 # A stale sentinel from an earlier attempt must not survive into this one.
@@ -444,7 +527,7 @@ swarm_db:
   node_name: node-1
 YAML
     printf '{"rke2_join_token": "token", "pki_auth_token": "auth"}\n' >"$root/run/secrets.json"
-    printf '{"version": 42, "result": "ok"}\n' >"$root/run/result.json"
+    printf '{"swarm_id": "g-1", "version": 42, "result": "ok", "custodians": ["dev", "azure-skr"], "mrenclave": "ab"}\n' >"$root/run/result.json"
     : >"$root/run/ok"
     : >"$root/calls"
 
@@ -467,6 +550,11 @@ case "\${1:-}" in
             done
             exit 1
         fi
+        # The record writes get their own code: a guest whose swarm-db schema
+        # predates SealedBackupEvents refuses those and nothing else.
+        case "\${2:-}" in
+            NodeProperties | SealedBackupEvents) exit \${SP_TEST_RECORD_EXIT:-0} ;;
+        esac
         exit \${SP_TEST_CREATE_EXIT:-0}
         ;;
 esac
@@ -493,10 +581,41 @@ grep -qx 'create SwarmSecrets rke2_join_token --value token' "$root/calls" \
     || fail "phase C did not write rke2_join_token; calls were: $(cat "$root/calls")"
 grep -q 'create NodeProperties --node node-1 --name sealed_backup_last_restore' "$root/calls" \
     || fail "phase C did not publish the restore result as a node property (R9)"
-grep -q 'create Measurements --node node-1 --measurement_type sealed_backup' "$root/calls" \
-    || fail "phase C did not write the sealed_backup audit row (R10)"
 [[ -e "$root/run/secrets.json" ]] \
     && fail "phase C left the decrypted rows on disk at $root/run/secrets.json"
+pass
+
+# The durable record is a SealedBackupEvents row, not a Measurements row.
+# NodeProperties and Measurements are both last-writer-wins, so they carry a
+# status and not a history - and "how are cluster keys recovered after a
+# complete shutdown" is not a question a status answers.
+grep -q 'create SealedBackupEvents --node node-1 --kind restore' "$root/calls" \
+    || fail "phase C did not append the restore event to SealedBackupEvents (R10); calls were: $(cat "$root/calls")"
+grep -q 'create Measurements' "$root/calls" \
+    && fail "phase C still writes a Measurements row; that table's id convention is node:type:target_node and the log belongs in SealedBackupEvents"
+pass
+
+# The event carries what the result file said, so the log is usable without the
+# payload store: which swarm, which version, which custodians answered.
+event_call="$(grep 'create SealedBackupEvents' "$root/calls")"
+for expected in '--swarm_id g-1' '--payload_version 42' '--result ok' '--custodians dev,azure-skr' '--mrenclave ab'; do
+    [[ "$event_call" == *"$expected"* ]] \
+        || fail "the restore event is missing '${expected}': ${event_call}"
+done
+[[ "$(grep -c 'create SealedBackupEvents' "$root/calls")" == "1" ]] \
+    || fail "phase C wrote more than one restore event"
+pass
+
+# Neither record may fail the unit. A guest whose swarm-db schema predates
+# SealedBackupEvents will refuse that insert, and the swarm is restored either
+# way - failing here would retry the whole restore over a bookkeeping row.
+root="$work/phase-c-no-events-table"; setup_phase_c "$root"
+SP_TEST_RECORD_EXIT=1 run_phase_c "$root" \
+    || fail "phase C must succeed when only the record writes fail: $(cat "$root/stderr")"
+grep -qx 'create SwarmSecrets rke2_join_token --value token' "$root/calls" \
+    || fail "phase C did not write the rows before the records"
+grep -q 'WARNING' "$root/stdout" \
+    || fail "a refused record must still be reported; stdout was: $(cat "$root/stdout")"
 pass
 
 # Create-only: a row the swarm already holds is left alone. The CLI enforces
@@ -518,6 +637,8 @@ root="$work/phase-c-no-gate"; setup_phase_c "$root"
 rm -f "$root/run/ok"
 run_phase_c "$root" && fail "phase C must refuse to run without the sentinel"
 [[ -s "$root/calls" ]] && fail "phase C wrote rows with no sentinel: $(cat "$root/calls")"
+[[ -e "$root/run/secrets.json" ]] \
+    || fail "phase C deleted the staged rows it was not cleared to read; phase A may still be mid-flight"
 pass
 
 # A reader that dies halfway must not look like a short but complete row set.
@@ -528,15 +649,43 @@ printf '[{"id": "a", "value": "ok"}, {"id": "b", "value": 7}]\n' >"$root/run/sec
 run_phase_c "$root" && fail "phase C must fail when the restored rows cannot be read in full"
 [[ -s "$root/calls" ]] \
     && fail "phase C wrote a partial row set from a truncated read: $(cat "$root/calls")"
+[[ -e "$root/run/secrets.json" ]] \
+    && fail "a row set that cannot be read in full will not read on the next attempt either; the plaintext must not survive"
 pass
 
-# A failed write fails the unit - and still destroys the staged plaintext,
-# because the trap owns that and not the happy path.
+# A failed write fails the unit and KEEPS the staged rows, which is the opposite
+# of what an EXIT trap would do and is the point.
+#
+# This unit has Restart=on-failure and runs against a database that has just
+# started and is still catching up, so a failed write is the transient case the
+# retry exists for. Destroying the rows on the way out would make the retry find
+# nothing and fail with "absent or empty" forever: phase A has already succeeded
+# with RemainAfterExit=yes and will not re-stage, so a transient swarm-db hiccup
+# would become a restore that only a reboot can finish.
 root="$work/phase-c-write-fails"; setup_phase_c "$root"
 SP_TEST_CREATE_EXIT=1 run_phase_c "$root" \
     && fail "phase C must fail when a row cannot be written"
 [[ -e "$root/run/secrets.json" ]] \
-    && fail "phase C left the decrypted rows on disk after a failed write"
+    || fail "phase C destroyed the staged rows after a RETRYABLE write failure; the retry can then never finish and only a reboot can"
+grep -q 'retries' "$root/stdout" \
+    || fail "the failure must say the rows were kept for the retry; stdout was: $(cat "$root/stdout")"
+pass
+
+# And the retry does finish: the writes are create-only, so the rows already
+# written are kept and the second attempt resumes where the first stopped.
+SP_TEST_EXISTING_SECRETS="pki_auth_token" run_phase_c "$root" \
+    || fail "the retry after a failed write must succeed: $(cat "$root/stderr")"
+[[ -e "$root/run/secrets.json" ]] \
+    && fail "phase C must destroy the staged rows once the write completes"
+pass
+
+# A row set that does not parse will not parse on the next attempt either, so
+# that refusal is permanent and the plaintext goes with it.
+root="$work/phase-c-unparseable"; setup_phase_c "$root"
+printf 'not json at all\n' >"$root/run/secrets.json"
+run_phase_c "$root" && fail "phase C must fail on an unparseable row set"
+[[ -e "$root/run/secrets.json" ]] \
+    && fail "phase C kept an unparseable row set; retrying cannot fix it, so the plaintext must not survive"
 pass
 
 # --- 5. the file names -----------------------------------------------------

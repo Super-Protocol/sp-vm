@@ -44,3 +44,25 @@ explicitly instead:
 The update script runs Node.js 24.18.0 and npm 11.16.0 in a pinned linux/amd64
 Docker image. Do not edit `package-lock.json` manually and do not add separate
 global `npm install` commands for these components.
+
+## Pending: pki-cert-generator 5.4.0 for `restore` mode (SUP-1186)
+
+`restore` mode renders a cert-gen config whose issuers carry
+`certRole: existing`, so the chain is imported from the restored PEMs instead of
+generated (tee-pki#79, merged). **`5.3.2`, pinned above, rejects that schema** —
+it predates the role.
+
+The pin is still `5.3.2` only because `5.4.0` is not on npm yet; pinning a
+version that does not exist would fail every image build, including builds that
+have nothing to do with a restore. Bump it and regenerate the lock as soon as
+`5.4.0` is published.
+
+Until then an image built from this tree can boot a node in `restore` mode, and
+`pki-cert-init.sh` fails closed when the generator refuses the config: the node
+stays visibly blocked with no chain anywhere, which is the same outcome as an
+unreachable custodian and is the correct one. What it cannot do is complete a
+restore.
+
+`@super-protocol/pki-sealed-backup` — the binary phase A shells out to — is
+deliberately *not* listed above either; it arrives with SUP-1185 (tee-pki#78).
+Without it phase A fails closed on "tool not found", with the same consequence.
