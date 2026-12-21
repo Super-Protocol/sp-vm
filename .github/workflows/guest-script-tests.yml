@@ -100,11 +100,15 @@ jobs:
 
       - name: Install what swarm-cli.py imports at module scope
         # The guest image ships these; a runner does not. pysqlite backs the
-        # throwaway database the CLI tests run against.
-        run: pip install --disable-pip-version-check sqlalchemy pymysql
+        # throwaway database the CLI tests run against. PyYAML is what the
+        # optional rook-ceph seeder uses to read /sp/swarm/config.yaml.
+        run: pip install --disable-pip-version-check sqlalchemy pymysql pyyaml
 
       - name: swarm-cli keeps the secrets a swarm already holds
         run: python -m unittest discover -s src/swarm-scripts/test -p 'test_*.py' -v
 
       - name: The bootstrap script mints each secret once
         run: bash src/swarm-scripts/test/test_initialize_secrets_rke2_token.sh
+
+      - name: The rook-ceph seeder stays off unless the provider-config flag is on
+        run: bash src/swarm-scripts/test/test_setup_rook_ceph.sh
