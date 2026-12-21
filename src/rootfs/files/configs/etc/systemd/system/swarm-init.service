@@ -36,7 +36,14 @@ ExecStart=/usr/local/bin/sp-boot-attempt.sh \
 # An initialization that only succeeds after boot has to revive the stack it
 # gated. These start jobs died with JOB_DEPENDENCY when the boot-time attempt
 # failed, and Restart= cannot help a unit whose start job never ran.
-ExecStartPost=-/usr/bin/systemctl --no-block start swarm-db.service swarm-host-agent.service swarm-images-load.service swarm-node.service swarm-services.service
+#
+# SUP-1186: swarm-restore-rows.service is named explicitly even though
+# swarm-services.service Wants= it. Starting swarm-services would pull it in, but
+# the revival contract this unit is held to (src/rootfs/tests/test_boot_gate_units.sh)
+# reads reverse-Requires, and relying on a Wants= that reads as decoration is how
+# a revival quietly stops happening. On any boot that is not a restore its
+# ExecCondition makes it a no-op.
+ExecStartPost=-/usr/bin/systemctl --no-block start swarm-db.service swarm-host-agent.service swarm-images-load.service swarm-node.service swarm-restore-rows.service swarm-services.service
 StandardOutput=append:/var/log/swarm-init.log
 StandardError=append:/var/log/swarm-init.log
 

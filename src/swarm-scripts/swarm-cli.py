@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from typing import List
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -470,6 +471,113 @@ def get_swarm_id_pointer(args: argparse.Namespace, db: dict, engine: Engine) -> 
   print(json.dumps(dict(row)))
 
 
+def insert_row_if_absent(engine: Engine, table: str, id_value: str, columns: dict, label: str) -> None:
+  """
+  insert_keyed_value_if_absent for a table that is wider than (id, value).
+
+  Same contract and the same reason for it: read the row first, keep whatever
+  the table already holds, and never ask SwarmDB to arbitrate a conflict,
+  because both of MySQL's conflict idioms land there as a last-writer-wins
+  upsert (SUP-700).
+
+  `table` and every key of `columns` are literals from this module, never user
+  input.
+  """
+  names = ", ".join(columns.keys())
+  placeholders = ", ".join(f":{name}" for name in columns)
+  select_sql = f"SELECT id FROM {table} WHERE id = :id LIMIT 1"
+  insert_sql = f"INSERT INTO {table} (id, {names}) VALUES (:id, {placeholders})"
+  try:
+    with engine.begin() as conn:
+      existing = conn.execute(text(select_sql), {"id": id_value}).first()
+      if existing is not None:
+        print(f"{label} '{id_value}' already exists, existing value preserved.")
+        return
+      conn.execute(text(insert_sql), {"id": id_value, **columns})
+  except Exception as exc:
+    print(f"MySQL execution failed: {exc}", file=sys.stderr)
+    sys.exit(1)
+  print(f"{label} '{id_value}' created.")
+
+
+def create_node_properties(args: argparse.Namespace, db: dict, engine: Engine) -> None:
+  """
+  Seed one cluster-wide node property, create-only.
+
+  SUP-1186: the restore path is the only caller. A restoring node has no
+  swarm-node worker yet - the restore happens before any plugin runs - so the
+  property channel that normally carries these values does not exist at that
+  point, and phase C of the restore is the earliest anything can be published at
+  all. Create-only, because this CLI's whole purpose is that it never overwrites
+  shared state; the worker's own channel keeps the value current afterwards.
+  """
+  node = args.node
+  name = args.name
+  value = args.value
+
+  if not node or not name or value is None:
+    print("NodeProperties requires --node, --name and --value.", file=sys.stderr)
+    sys.exit(1)
+
+  # The primary key convention of the entity (libs/swarm-db NodeProperty).
+  id_value = f"{node}:{name}"
+  now_ms = args.ts or str(int(time.time() * 1000))
+  insert_row_if_absent(
+    engine,
+    "NodeProperties",
+    id_value,
+    {"node": node, "name": name, "value": value, "created_ts": now_ms, "updated_ts": now_ms},
+    "NodeProperties",
+  )
+
+
+def create_sealed_backup_events(args: argparse.Namespace, db: dict, engine: Engine) -> None:
+  """
+  Append one sealed-backup event, create-only.
+
+  SUP-1186: the audit half of R10. `NodeProperties` and `Measurements` are both
+  last-writer-wins, so they carry a status and not a history - and "how are
+  cluster keys recovered after a complete shutdown" is not a question a status
+  answers. This table is the history.
+
+  The timestamp is part of the id, which is what makes an append-only log work
+  on a CRDT store with no sequencer: `<node>:<ts>:<kind>` is unique per event,
+  so last-writer-wins never fires because no id is ever written twice, and the
+  rows merge across peers in any order.
+
+  Two writers, and this is the one that cannot be the plugin: the restore event
+  happens on a node that has no SwarmDB until phase C creates one, long before
+  any plugin runs.
+  """
+  node = args.node
+  kind = args.kind
+  result = args.result
+
+  if not node or not kind or not result:
+    print("SealedBackupEvents requires --node, --kind and --result.", file=sys.stderr)
+    sys.exit(1)
+
+  now_ms = args.ts or str(int(time.time() * 1000))
+  # The primary key convention of the entity (libs/swarm-db SealedBackupEvent).
+  id_value = f"{node}:{now_ms}:{kind}"
+  insert_row_if_absent(
+    engine,
+    "SealedBackupEvents",
+    id_value,
+    {
+      "node": node,
+      "kind": kind,
+      "swarm_id": args.swarm_id or None,
+      "payload_version": args.payload_version,
+      "mrenclave": args.mrenclave or None,
+      "custodians": args.custodians or None,
+      "result": result,
+      "ts": now_ms,
+    },
+    "SealedBackupEvents",
+  )
+
+
 def create_swarm_secrets(args: argparse.Namespace, db: dict, engine: Engine) -> None:
   """
   Insert or keep a SwarmSecret: an existing secret is never overwritten.
@@ -616,6 +724,8 @@ COMMANDS = {
   "get:ClusterPolicyMeasurementRules": get_cluster_policy_measurement_rules,
   "create:ClusterPolicyPreferenceRules": create_cluster_policy_preference_rules,
   "get:ClusterPolicyPreferenceRules": get_cluster_policy_preference_rules,
+  "create:NodeProperties": create_node_properties,
+  "create:SealedBackupEvents": create_sealed_backup_events,
 }
 
 
@@ -634,6 +744,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
       "ClusterPolicyPreferenceRules",
       "SwarmSecrets",
       "SwarmIdPointer",
+      "NodeProperties",
+      "SealedBackupEvents",
     ],
   )
   # Positional optional id (first non-key=value), like the original script
@@ -670,6 +782,18 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
 
   # SwarmSecrets options
   parser.add_argument("--value")
+
+  # NodeProperties / SealedBackupEvents options (SUP-1186). --ts is injectable so
+  # a caller can put the same instant in the property value and the row id, and
+  # so a test does not have to race the clock.
+  parser.add_argument("--node")
+  parser.add_argument("--ts")
+  parser.add_argument("--kind", choices=["seal", "unseal", "restore", "advance"])
+  parser.add_argument("--swarm_id")
+  parser.add_argument("--payload_version", type=int)
+  parser.add_argument("--mrenclave")
+  parser.add_argument("--custodians")
+  parser.add_argument("--result")
 
   ns = parser.parse_args(argv)
   # If a positional id was provided, prefer it unless --id was set

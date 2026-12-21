@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+import copy
 import ipaddress
 import json
 import os
@@ -18,13 +19,29 @@ from typing import NamedTuple
 import yaml
 
 SWARM_KEY_FILE = "/etc/swarm/swarm.key"
-# The two values detect_swarm_pki_state() can return, and the file
+# The three values detect_swarm_pki_state() can return, and the file
 # pki-vm-mode.service writes one of them to. Named rather than spelled twice:
 # the renderer below now READS this word back, so the writer and the reader have
 # to agree, and a typo in either is a node that gossips against the wrong set.
 VM_MODE_INIT = "init"
 VM_MODE_NORMAL = "normal"
+# SUP-1186: the sealed-backup restore path. A third mode and not a flag on
+# `init`, because the three differ in where the node certificate comes from - a
+# freshly generated root, another node's PKI Authority, or a root that exists
+# only in restored rows - and that is a three-way branch, not a boolean.
+VM_MODE_RESTORE = "restore"
 SWARM_VM_MODE_FILE = "/etc/swarm/swarm-vm-mode"
+
+# Phase A (swarm-restore.service) writes here and phase C
+# (swarm-restore-rows.service) consumes it. tmpfs: the decrypted rows that are
+# not PKI material pass through this file and must not reach a disk (R8).
+RESTORE_RUNTIME_DIR = "/run/swarm-restore"
+# The fail-closed gate. pki-cert-init.sh generates nothing in `restore` mode
+# while this file is absent, so a node that cannot reach its custodians stays
+# visibly blocked instead of creating a second, unrelated chain.
+RESTORE_OK_SENTINEL = f"{RESTORE_RUNTIME_DIR}/ok"
+RESTORE_SECRETS_FILE = f"{RESTORE_RUNTIME_DIR}/secrets.json"
+RESTORE_RESULT_FILE = f"{RESTORE_RUNTIME_DIR}/result.json"
 
 SWARM_CPU_TYPE_FILE = "/etc/swarm/swarm-cpu-type"
 SWARM_NETWORK_TYPE_FILE = "/etc/swarm/swarm-network-type"
@@ -421,6 +438,128 @@ def patch_template(
     return template
 
 
+def restore_template(template: dict) -> dict:
+    """Turn the generation template into the import template `restore` mode needs.
+
+    Derived from the shipped template instead of being a second file on purpose.
+    The ids, the certificate types and the signer graph have to be exactly the
+    ones this swarm's chain was generated with - they are also the SwarmSecrets
+    row names `00-initialize-secrets.sh` stores and the restore unit writes back
+    - so a second file that can drift from the first is a second file that
+    eventually will, and the symptom would be a node certificate issued from the
+    wrong subroot.
+
+    Every CA in the template becomes a `certRole: existing` entry that points at
+    the directory the generated chain would have been written to, which is
+    exactly where the restore unit put the restored PEMs. The end-entity entries
+    are passed through untouched, so pass 3 of tee-pki's ChainGenerator issues
+    this node's certificate from the restored device-enrollment subroot.
+    """
+    certificates = template.get("certificates")
+    if not isinstance(certificates, list):
+        raise ValueError("Invalid template: 'certificates' must be a list")
+
+    rendered = []
+    imported = []
+    for index, cert in enumerate(certificates):
+        if not isinstance(cert, dict):
+            raise ValueError(f"Invalid template: 'certificates[{index}]' must be a mapping")
+
+        cert_role = cert.get("certRole")
+        cert_id = cert.get("id")
+        if not isinstance(cert_id, str) or not cert_id.strip():
+            raise ValueError(
+                f"Invalid template: 'certificates[{index}].id' must be a non-empty string"
+            )
+
+        if cert_role == "endentity":
+            rendered.append(copy.deepcopy(cert))
+            continue
+
+        if cert_role not in ("root", "subroot"):
+            raise ValueError(
+                f"Invalid template: '{cert_id}.certRole' is '{cert_role}'; a restore "
+                "template is rendered from roots, subroots and end-entities only"
+            )
+
+        output_path = cert.get("outputPath")
+        if not isinstance(output_path, str) or not output_path.strip():
+            raise ValueError(
+                f"Invalid template: '{cert_id}.outputPath' must be a non-empty string; "
+                "it is where the restored PEMs are read from"
+            )
+
+        cert_type = cert.get("certType")
+        if not isinstance(cert_type, str) or not cert_type.strip():
+            raise ValueError(
+                f"Invalid template: '{cert_id}.certType' must be a non-empty string"
+            )
+
+        entry = {
+            "id": cert_id,
+            "certRole": "existing",
+            "certType": cert_type,
+            # The directory the chain was generated into is the directory the
+            # restore unit writes the restored chain back to.
+            "importPath": output_path,
+        }
+        # An imported entry may only be signed by another imported entry, and
+        # every CA in this template is imported, so the signer graph carries over
+        # unchanged. A root has no signer and keeps none.
+        if cert_role == "subroot":
+            signer = cert.get("signer")
+            if not isinstance(signer, str) or not signer.strip():
+                raise ValueError(
+                    f"Invalid template: '{cert_id}.signer' must be a non-empty string"
+                )
+            entry["signer"] = signer
+        rendered.append(entry)
+        imported.append(cert_id)
+
+    if not imported:
+        raise ValueError(
+            "Invalid template: a restore template needs at least one CA to import; "
+            "this one declares no root and no subroot"
+        )
+    if not any(cert.get("certRole") == "endentity" for cert in rendered):
+        raise ValueError(
+            "Invalid template: a restore template needs the end-entity entry for "
+            "this node's certificate; this one declares none"
+        )
+
+    restored = {key: value for key, value in template.items() if key != "certificates"}
+    restored["certificates"] = rendered
+    return restored
+
+
+def require_restored_swarm_key(swarm_key_path: Path | None = None) -> None:
+    """In `restore` mode the swarm key is an input, never something to generate.
+
+    generate_swarm_key() skips an existing file, so the restored key survives it
+    - but the file being ABSENT in restore mode is not a case to paper over by
+    minting one. That key is what swarm-db encrypts gossip with: a fresh one
+    here and the restored node's ring runs on a key no other node has, which is
+    the exact fork the three-phase ordering exists to prevent.
+    """
+    # Resolved at call time, not bound into the signature: the path is a module
+    # constant a test has to be able to point elsewhere, and a default argument
+    # would freeze /etc/swarm/swarm.key at import.
+    swarm_key_path = swarm_key_path or Path(SWARM_KEY_FILE)
+
+    if not swarm_key_path.exists():
+        raise ValueError(
+            f"Refusing to render a restore config: {swarm_key_path} does not exist. "
+            "swarm-restore.service writes the restored swarm key before this runs; "
+            "generating one here would put this node's gossip on a key no other "
+            "node of the swarm holds"
+        )
+    if not swarm_key_path.read_text(encoding="utf-8").strip():
+        raise ValueError(
+            f"Refusing to render a restore config: {swarm_key_path} is empty"
+        )
+    log("INFO", f"Using the restored swarm key at {swarm_key_path}")
+
+
 def validate_cert_lifetimes(template: dict) -> None:
     """Reject a chain in which a certificate outlives the certificate that signs it.
 
@@ -537,6 +676,239 @@ def read_ca_discovery(pki_authority: dict) -> str | None:
             f"'{CA_DISCOVERY_PEERS}' or null"
         )
     return CA_DISCOVERY_PEERS
+
+
+# SUP-1186: the `restore` section of /sp/swarm/config.yaml.
+#
+# Every field is validated here, before anything is fetched or decrypted, and an
+# unknown key is an error rather than a value that silently does nothing: this
+# section is the only place an operator says which swarm to bring back and which
+# custodians may be asked to unwrap it, and a typo in it is a node that either
+# restores the wrong swarm or restores nothing at all.
+_RESTORE_KEYS = (
+    "enabled",
+    "swarm_id",
+    "min_version",
+    "root_fingerprint",
+    "store",
+    "custodians",
+    "threshold",
+    "allow_new_swarm",
+)
+# The payload store is untrusted either way - every guarantee comes from the
+# payload's own AEAD tag, signature and operator pin - so this list is about
+# which fetchers the image ships, not about which stores are trusted.
+_RESTORE_STORE_BACKENDS = ("s3", "azure-blob", "file", "custodian", "git")
+_FINGERPRINT_HEX_DIGITS = 64
+
+
+def normalize_root_fingerprint(value: str) -> str:
+    """The operator's optional root pin, in the one spelling the verifier uses.
+
+    tee-pki compares `X509Certificate.fingerprint256`, which is colon-separated
+    uppercase hex, and an operator copying a fingerprint out of `openssl x509`
+    or a browser gets a different spelling of the same bytes. Normalising here
+    rather than demanding one form turns a whole class of "the pin never
+    matched" into a non-event; a value that is not 32 bytes of hex at all is
+    still an error.
+    """
+    compact = value.replace(":", "").replace(" ", "").strip()
+    if len(compact) != _FINGERPRINT_HEX_DIGITS or any(
+        char not in "0123456789abcdefABCDEF" for char in compact
+    ):
+        raise ValueError(
+            "Invalid config: 'restore.root_fingerprint' must be a SHA-256 "
+            f"certificate fingerprint ({_FINGERPRINT_HEX_DIGITS} hex digits, "
+            f"colons optional), got '{value}'"
+        )
+    upper = compact.upper()
+    return ":".join(upper[index : index + 2] for index in range(0, len(upper), 2))
+
+
+def read_restore(config_data: dict) -> dict | None:
+    """Return the validated `restore` section, or None when there is none.
+
+    The fields that name what to restore - `swarm_id`, `store`, `custodians` -
+    are required only once `enabled` is true. A section that is present and off
+    is still type-checked, so a mistake in it is found before the boot that
+    depends on it rather than during one.
+    """
+    section = config_data.get("restore")
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise ValueError("Invalid config: 'restore' must be a mapping")
+
+    unknown = sorted(set(section) - set(_RESTORE_KEYS))
+    if unknown:
+        raise ValueError(
+            "Invalid config: unknown key(s) in 'restore': "
+            + ", ".join(f"'{name}'" for name in unknown)
+            + f"; allowed: {', '.join(_RESTORE_KEYS)}"
+        )
+
+    enabled = read_optional_bool(section.get("enabled"), "restore.enabled")
+    enabled = bool(enabled)
+    allow_new_swarm = bool(
+        read_optional_bool(section.get("allow_new_swarm"), "restore.allow_new_swarm")
+    )
+
+    swarm_id = section.get("swarm_id")
+    if has_non_empty_value(swarm_id, "restore.swarm_id", str):
+        swarm_id = swarm_id.strip()
+    elif enabled:
+        raise ValueError(
+            "Invalid config: 'restore.swarm_id' must name the swarm being "
+            "restored when 'restore.enabled' is true"
+        )
+    else:
+        swarm_id = ""
+
+    min_version = section.get("min_version")
+    if min_version is None:
+        min_version = 0
+    if isinstance(min_version, bool) or not isinstance(min_version, int) or min_version < 0:
+        raise ValueError(
+            "Invalid config: 'restore.min_version' must be a non-negative integer"
+        )
+
+    root_fingerprint = section.get("root_fingerprint")
+    if has_non_empty_value(root_fingerprint, "restore.root_fingerprint", str):
+        root_fingerprint = normalize_root_fingerprint(root_fingerprint)
+    else:
+        root_fingerprint = ""
+
+    store = section.get("store")
+    if store is None:
+        if enabled:
+            raise ValueError(
+                "Invalid config: 'restore.store' must name where the sealed "
+                "payloads are kept when 'restore.enabled' is true"
+            )
+        store = {}
+    else:
+        store = ensure_mapping(store, "restore.store")
+        backend = store.get("backend")
+        if not isinstance(backend, str) or backend.strip() not in _RESTORE_STORE_BACKENDS:
+            raise ValueError(
+                "Invalid config: 'restore.store.backend' must be one of "
+                + ", ".join(f"'{name}'" for name in _RESTORE_STORE_BACKENDS)
+            )
+        store = {**store, "backend": backend.strip()}
+
+    custodians = read_restore_custodians(section.get("custodians"), required=enabled)
+    threshold = read_restore_threshold(section.get("threshold"), len(custodians))
+
+    # The swarm names itself twice in this file and both have to be the same
+    # swarm. `global_id` is what 00-initialize-secrets.sh writes into
+    # SwarmIdPointer, and the unseal step pins the payload against
+    # `restore.swarm_id` - so a mismatch restores one swarm's secrets under
+    # another swarm's id, and the first thing that notices is whatever reads the
+    # pointer, long after the restore reported success.
+    global_id = config_data.get("global_id")
+    if (
+        enabled
+        and has_non_empty_value(global_id, "global_id", str)
+        and global_id.strip() != swarm_id
+    ):
+        raise ValueError(
+            "Inconsistent /sp/swarm/config.yaml: 'restore.swarm_id' is "
+            f"'{swarm_id}' but 'global_id' is '{global_id.strip()}'. The restored "
+            "secrets would be written under an id that is not the swarm they "
+            "belong to"
+        )
+
+    return {
+        "enabled": enabled,
+        "swarm_id": swarm_id,
+        "min_version": min_version,
+        "root_fingerprint": root_fingerprint,
+        "store": store,
+        "custodians": custodians,
+        "threshold": threshold,
+        "allow_new_swarm": allow_new_swarm,
+    }
+
+
+def read_restore_custodians(value, *, required: bool) -> list:
+    if value is None:
+        if required:
+            raise ValueError(
+                "Invalid config: 'restore.custodians' must list at least one "
+                "custodian when 'restore.enabled' is true"
+            )
+        return []
+    if not isinstance(value, list):
+        raise ValueError("Invalid config: 'restore.custodians' must be a list")
+    if required and not value:
+        raise ValueError(
+            "Invalid config: 'restore.custodians' must list at least one "
+            "custodian when 'restore.enabled' is true"
+        )
+
+    custodians = []
+    backends = []
+    for index, entry in enumerate(value):
+        entry = ensure_mapping(entry, f"restore.custodians[{index}]")
+        backend = entry.get("backend")
+        if not isinstance(backend, str) or not backend.strip():
+            raise ValueError(
+                f"Invalid config: 'restore.custodians[{index}].backend' must be "
+                "a non-empty string"
+            )
+        backend = backend.strip()
+        # Two entries for the same backend would both be asked for the same
+        # share and the k-of-n count would overstate how many independent
+        # parties actually have to agree.
+        if backend in backends:
+            raise ValueError(
+                f"Invalid config: 'restore.custodians' lists '{backend}' twice"
+            )
+        backends.append(backend)
+        custodians.append({**entry, "backend": backend})
+    return custodians
+
+
+def read_restore_threshold(value, custodian_count: int) -> dict:
+    """`k` shares out of `n`, with the obvious default and the checks that matter.
+
+    `n` may exceed the number of configured custodians - an offline Shamir share
+    held by a person is one of the n and is not reachable from a config - but it
+    can never be smaller, because then some wrapped share in the payload would
+    belong to no party at all.
+    """
+    if value is None:
+        if custodian_count == 0:
+            return {"k": 0, "n": 0}
+        return {"k": custodian_count, "n": custodian_count}
+
+    threshold = ensure_mapping(value, "restore.threshold")
+    unknown = sorted(set(threshold) - {"k", "n"})
+    if unknown:
+        raise ValueError(
+            "Invalid config: unknown key(s) in 'restore.threshold': "
+            + ", ".join(f"'{name}'" for name in unknown)
+        )
+    numbers = {}
+    for field in ("k", "n"):
+        number = threshold.get(field)
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValueError(
+                f"Invalid config: 'restore.threshold.{field}' must be a positive integer"
+            )
+        numbers[field] = number
+
+    if numbers["k"] > numbers["n"]:
+        raise ValueError(
+            "Invalid config: 'restore.threshold.k' cannot exceed "
+            f"'restore.threshold.n' ({numbers['k']} > {numbers['n']})"
+        )
+    if custodian_count > numbers["n"]:
+        raise ValueError(
+            f"Invalid config: 'restore.custodians' lists {custodian_count} "
+            f"custodian(s) but 'restore.threshold.n' is {numbers['n']}"
+        )
+    return numbers
 
 
 def read_network_id(pki_authority: dict, *, required: bool) -> str | None:
@@ -1134,6 +1506,11 @@ def detect_swarm_pki_state(
     the bootstrap role: once the operator has written that swarm's peers and CA
     into this node's provider config, the node enrols like any other node, no
     matter that it was the one that bootstrapped it.
+
+    `restore` (SUP-1186) sits under that same precedence rule and nowhere else:
+    a config that names an existing swarm is `normal` whatever its `restore`
+    section says, which is also what ends the restored node's restore role once
+    its config is promoted to a join config.
     """
     swarm_db = config_data.get("swarm_db") or {}
     if not isinstance(swarm_db, dict):
@@ -1149,8 +1526,19 @@ def detect_swarm_pki_state(
     # them fall through to the body below unchanged - and that body is not
     # edited. A reviewer can prove the compatibility claim by reading these
     # three lines (docs/09-self-assembly.md, D1 and D6).
+    restore = read_restore(config_data)
+
     ca_discovery = read_ca_discovery(pki_authority)
     if ca_discovery is not None:
+        if restore is not None and restore["enabled"]:
+            # Self-assembly decides whether a boot may create a swarm with the
+            # seed rule, every boot, from what the peers are serving. A restore
+            # is the operator asserting the opposite - that no peer can serve
+            # anything - and the two cannot both arbitrate the same boot.
+            raise ValueError(
+                "Inconsistent /sp/swarm/config.yaml: 'restore.enabled' cannot "
+                "be combined with 'pki_authority.caDiscovery'"
+            )
         return detect_self_assembly_state(
             swarm_db,
             pki_authority,
@@ -1183,6 +1571,13 @@ def detect_swarm_pki_state(
                 "'swarm_db.bootstrap' is set and this config names an existing swarm: "
                 "enrolling in 'normal' mode, the chain and the swarm key are not regenerated",
             )
+        if restore is not None and restore["enabled"]:
+            log(
+                "INFO",
+                "'restore.enabled' is set and this config names an existing swarm: "
+                "enrolling in 'normal' mode, nothing is unsealed. This is what a "
+                "restored node's promoted config looks like on its next boot",
+            )
         return VM_MODE_NORMAL
 
     if has_join_addresses or has_ca_bundle or has_servers:
@@ -1191,6 +1586,35 @@ def detect_swarm_pki_state(
             "'pki_authority.caBundle' and 'pki_authority.servers' must be either all empty "
             "or all non-empty"
         )
+
+    if restore is not None and restore["enabled"]:
+        # Checked here rather than in read_restore: `swarm_db.bootstrap: false`
+        # is only contradictory once this config turns out to name no swarm, and
+        # read_restore does not get to see the rest of the config.
+        if may_bootstrap is False:
+            raise ValueError(
+                "Inconsistent /sp/swarm/config.yaml: 'restore.enabled' is true "
+                "but 'swarm_db.bootstrap' is false. A restoring node is the "
+                "swarm's first node and has to be allowed to bootstrap it; set "
+                "'swarm_db.bootstrap: true', or clear 'restore.enabled' and give "
+                "this node the peers and CA of a swarm that is already running."
+            )
+        log(
+            "INFO",
+            f"'restore.enabled' is set for swarm '{restore['swarm_id']}' and this "
+            f"config names no swarm to join: restoring from "
+            f"{len(restore['custodians'])} custodian(s), "
+            f"{restore['threshold']['k']}-of-{restore['threshold']['n']}. Nothing "
+            "is generated; a failure to unseal leaves this node blocked rather "
+            "than creating a new swarm"
+            + (
+                " (restore.allow_new_swarm is set: a failure to unseal creates a "
+                "NEW swarm instead)"
+                if restore["allow_new_swarm"]
+                else ""
+            ),
+        )
+        return VM_MODE_RESTORE
 
     if may_bootstrap is False:
         raise ValueError(
@@ -1747,13 +2171,16 @@ def run_get_vm_mode(config_path: Path, output_path: Path) -> int:
         return 255
 
 
-def run_configure(template_path: Path, output_path: Path):
+def run_configure(template_path: Path, output_path: Path, mode: str = VM_MODE_INIT):
     if not template_path.exists():
         log("ERROR", f"Template file does not exist: {template_path}")
         return 1
 
     try:
-        generate_swarm_key()
+        if mode == VM_MODE_RESTORE:
+            require_restored_swarm_key()
+        else:
+            generate_swarm_key()
         log("INFO", f"Loading template from {template_path}")
         template_data = yaml.safe_load(template_path.read_text(encoding="utf-8"))
         if not isinstance(template_data, dict):
@@ -1785,6 +2212,18 @@ def run_configure(template_path: Path, output_path: Path):
         rendered_data = patch_template(
             template_data, network_type, nvtrust, network_id
         )
+
+        if mode == VM_MODE_RESTORE:
+            # Last, so the import entries carry none of the fields patch_template
+            # just set on the roots: on a restore the network type and the
+            # network ID are read back off the restored root itself, which is the
+            # only answer that cannot contradict what every other node verifies.
+            rendered_data = restore_template(rendered_data)
+            log(
+                "INFO",
+                "Rendered a restore config: the chain is imported from disk and "
+                "only this node's certificate is issued",
+            )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
@@ -1879,6 +2318,43 @@ def run_swarm_db_join_addresses(
         return 1
 
 
+def run_restore_config(config_path: Path) -> int:
+    """Print the validated `restore` section as JSON on stdout.
+
+    stdout rather than an `--output` file, for the same reason
+    `swarm-db-join-addresses` uses it: the one caller is a shell script that
+    needs the value in a variable. log() writes to stderr, so stdout carries the
+    JSON and nothing else.
+
+    This is also the only validation of the restore section that runs before
+    anything is fetched: swarm-restore.sh reads it first and fails the unit on a
+    non-zero exit, so a malformed section costs a console block rather than a
+    half-finished restore.
+    """
+    if not config_path.exists():
+        log("ERROR", f"Config file does not exist: {config_path}")
+        return 1
+
+    try:
+        config_data = load_swarm_config(config_path)
+        restore = read_restore(config_data)
+        if restore is None:
+            raise ValueError(
+                f"{config_path} carries no 'restore' section; this node is not "
+                "configured to restore a swarm"
+            )
+        if not restore["enabled"]:
+            raise ValueError(
+                f"{config_path} has 'restore.enabled' unset or false; this node is "
+                "not configured to restore a swarm"
+            )
+        print(json.dumps(restore, sort_keys=True))
+        return 0
+    except Exception as error:
+        log("ERROR", f"Failed to read the restore configuration: {error}")
+        return 1
+
+
 def run_apply_tdx_collateral(
     config_path: Path,
     qcnl_path: Path,
@@ -1937,6 +2413,17 @@ def main():
     )
     configure_parser.add_argument("--template", required=True, help="Path to cert-gen config template")
     configure_parser.add_argument("--output", required=True, help="Path to rendered cert-gen config")
+    configure_parser.add_argument(
+        "--mode",
+        choices=(VM_MODE_INIT, VM_MODE_RESTORE),
+        default=VM_MODE_INIT,
+        help=(
+            f"'{VM_MODE_INIT}' renders the chain-generation config; "
+            f"'{VM_MODE_RESTORE}' renders a config that imports the restored chain "
+            "from disk and issues only this node's certificate (default: "
+            f"{VM_MODE_INIT})"
+        ),
+    )
 
     validate_template_parser = subparsers.add_parser(
         "validate-template",
@@ -1993,6 +2480,16 @@ def main():
         help="Path to output vm-mode file",
     )
 
+    restore_config_parser = subparsers.add_parser(
+        "restore-config",
+        help="Validate the 'restore' section and print it as JSON on stdout",
+    )
+    restore_config_parser.add_argument(
+        "--config",
+        default="/sp/swarm/config.yaml",
+        help="Path to swarm config (default: /sp/swarm/config.yaml)",
+    )
+
     collateral_parser = subparsers.add_parser(
         "apply-tdx-collateral",
         help="Point QCNL at the local PCCS or the configured site PCCS",
@@ -2021,7 +2518,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "configure":
-        return run_configure(Path(args.template), Path(args.output))
+        return run_configure(Path(args.template), Path(args.output), args.mode)
 
     if args.command == "validate-template":
         return run_validate_template(Path(args.template))
@@ -2036,6 +2533,9 @@ def main():
 
     if args.command == "get-vm-mode":
         return run_get_vm_mode(Path(args.config), Path(args.output))
+
+    if args.command == "restore-config":
+        return run_restore_config(Path(args.config))
 
     if args.command == "apply-tdx-collateral":
         return run_apply_tdx_collateral(

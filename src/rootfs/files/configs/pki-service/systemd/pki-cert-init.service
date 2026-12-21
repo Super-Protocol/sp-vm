@@ -3,6 +3,21 @@ Description=PKI certificate initialization service
 After=sp-nvidia-gpu-ready.service tdx-collateral.service pki-vm-mode.service
 Wants=pki-vm-mode.service
 Requires=sp-nvidia-gpu-ready.service tdx-collateral.service pki-vm-mode.service
+# SUP-1186: phase A of a sealed restore has to finish before this unit starts,
+# and a bare Before= on swarm-restore.service would order nothing.
+# pki-vm-mode.service's ExecStartPost is
+# `systemctl --no-block start pki-cert-init.service pki-authority-sync.service`,
+# so the two land in DIFFERENT transactions and this unit can win the race. It
+# would then hit the sentinel gate in pki-cert-init.sh, fail closed as designed,
+# print the console block and retry 60s later - correct behaviour reached by a
+# race, costing a spurious failure on every restore boot.
+#
+# Wants=/After= here pulls the restore into THIS transaction and orders it. On a
+# plain `init` boot swarm-restore.service's ExecCondition makes it go inactive
+# with Result=success, satisfying both - the same property the comments below
+# already rely on for pki-authority-sync.
+Wants=swarm-restore.service
+After=swarm-restore.service
 # SUP-375: retry forever, but never faster than RestartSec.
 StartLimitIntervalSec=0
 
@@ -22,7 +37,16 @@ RemainAfterExit=yes
 TimeoutStartSec=300
 Restart=on-failure
 RestartSec=60
-ExecCondition=/bin/bash -c '[[ "$(head -n1 /etc/swarm/swarm-vm-mode 2>/dev/null | tr -d "[:space:]")" == "init" ]]'
+# SUP-1186: `init` or `restore`. The two share this unit because both issue this
+# node's certificate here; they differ in whether the chain above it is generated
+# or imported, which pki-cert-init.sh decides. The fail-closed gate for a restore
+# is inside that script and NOT here: a condition-skipped unit reports
+# Result=success and prints nothing, and a node that was told to restore a swarm
+# and could not has to be loud.
+# `case` and not `[[ =~ ]]`: a regex anchor would put a bare `$` in an Exec line,
+# which is where systemd's own variable expansion lives, and a unit file is the
+# wrong place to rely on what it does with one.
+ExecCondition=/bin/bash -c 'case "$(head -n1 /etc/swarm/swarm-vm-mode 2>/dev/null | tr -d "[:space:]")" in init|restore) exit 0 ;; *) exit 1 ;; esac'
 # Offline only. QPL's libcurl reads this path and does not honor
 # CURL_CA_BUNDLE. The bind is private to this service, so the guest system
 # trust store is unchanged and Node keeps its own CA store.

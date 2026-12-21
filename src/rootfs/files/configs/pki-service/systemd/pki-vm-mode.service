@@ -65,7 +65,14 @@ ExecStart=/usr/local/bin/sp-boot-attempt.sh \
 # therefore pulls it in. On a SEED (vm-mode=init) it is the other way round:
 # pki-authority-sync is the skipped one and pki-cert-init starts swarm-init
 # directly. Both paths verified under systemd 255.
-ExecStartPost=-/usr/bin/systemctl --no-block start pki-cert-init.service pki-authority-sync.service
+#
+# SUP-1186: swarm-restore.service joins the list for the same reason, and naming
+# it in the SAME `systemctl start` as pki-cert-init.service is also what puts the
+# two in one transaction - which is what makes pki-cert-init's
+# After=swarm-restore.service order anything at all. On a boot that is not a
+# restore its ExecCondition makes it a no-op, exactly as the other two are on the
+# role they do not apply to.
+ExecStartPost=-/usr/bin/systemctl --no-block start swarm-restore.service pki-cert-init.service pki-authority-sync.service
 
 [Install]
 WantedBy=multi-user.target

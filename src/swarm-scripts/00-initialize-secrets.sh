@@ -4,9 +4,19 @@ set -euo pipefail
 CONFIG="${CONFIG:-/sp/swarm/config.yaml}"
 VM_MODE_FILE="${VM_MODE_FILE:-/etc/swarm/swarm-vm-mode}"
 
+# True on the node that creates the swarm's cluster-wide secrets - and, since
+# SUP-1186, on the node that restores them. A restore boot still has to run
+# every write below: the writes are create-only, so a restored row is kept and
+# anything the payload did not carry is seeded exactly as on a fresh swarm. It
+# also has to reach the `rm -rf "$SWARM_INIT_CERTS_DIR"` at the end, because on a
+# restore that directory holds the swarm's RESTORED private keys and must not
+# survive the boot.
 is_swarm_init_mode() {
   [ -f "$VM_MODE_FILE" ] || return 1
-  [ "$(head -n1 "$VM_MODE_FILE" | tr -d '[:space:]')" = "init" ]
+  case "$(head -n1 "$VM_MODE_FILE" | tr -d '[:space:]')" in
+    init | restore) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 cfg() {

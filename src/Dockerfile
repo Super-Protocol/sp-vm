@@ -361,6 +361,12 @@ ADD rootfs/files/configs/pki-service/scripts/*.sh "${OUTPUTDIR}/usr/local/bin/pk
 ADD rootfs/files/configs/pki-service/systemd/pki-authority-sync.service "${OUTPUTDIR}/etc/systemd/system"
 ADD rootfs/files/configs/pki-service/systemd/pki-cert-init.service "${OUTPUTDIR}/etc/systemd/system"
 ADD rootfs/files/configs/pki-service/systemd/pki-vm-mode.service "${OUTPUTDIR}/etc/systemd/system"
+# SUP-1186: the two phases of a sealed restore. Both are ExecCondition-gated on
+# vm-mode `restore`, so on every other boot they go inactive with
+# Result=success - which is what lets pki-cert-init and swarm-services order
+# against them unconditionally.
+ADD rootfs/files/configs/pki-service/systemd/swarm-restore.service "${OUTPUTDIR}/etc/systemd/system"
+ADD rootfs/files/configs/pki-service/systemd/swarm-restore-rows.service "${OUTPUTDIR}/etc/systemd/system"
 ADD rootfs/files/configs/pki-service/systemd/tdx-collateral.service "${OUTPUTDIR}/etc/systemd/system"
 ADD rootfs/files/configs/pki-service/systemd/pki-vm-measurements.service "${OUTPUTDIR}/etc/systemd/system"
 ADD rootfs/files/configs/pki-service/systemd/pki-vm-measurements-healthcheck.service "${OUTPUTDIR}/etc/systemd/system"
@@ -373,10 +379,14 @@ ADD rootfs/files/configs/usr/local/bin/sp-boot-attempt.sh "${OUTPUTDIR}/usr/loca
 ADD rootfs/files/configs/usr/local/bin/pki-cert-init.sh "${OUTPUTDIR}/usr/local/bin/pki-cert-init.sh"
 ADD rootfs/files/configs/usr/local/bin/pki-vm-mode.sh "${OUTPUTDIR}/usr/local/bin/pki-vm-mode.sh"
 ADD rootfs/files/configs/usr/local/bin/tdx-collateral.sh "${OUTPUTDIR}/usr/local/bin/tdx-collateral.sh"
+ADD rootfs/files/configs/usr/local/bin/swarm-restore.sh "${OUTPUTDIR}/usr/local/bin/swarm-restore.sh"
+ADD rootfs/files/configs/usr/local/bin/swarm-restore-rows.sh "${OUTPUTDIR}/usr/local/bin/swarm-restore-rows.sh"
 RUN chmod 0755 "${OUTPUTDIR}/usr/local/bin/pki-authority-sync.sh" \
           "${OUTPUTDIR}/usr/local/bin/sp-boot-attempt.sh" \
           "${OUTPUTDIR}/usr/local/bin/pki-cert-init.sh" \
           "${OUTPUTDIR}/usr/local/bin/pki-vm-mode.sh" \
+          "${OUTPUTDIR}/usr/local/bin/swarm-restore.sh" \
+          "${OUTPUTDIR}/usr/local/bin/swarm-restore-rows.sh" \
           "${OUTPUTDIR}/usr/local/bin/tdx-collateral.sh"
 RUN mkdir -p "${OUTPUTDIR}/etc/super/pki-authority-sync"
 ADD rootfs/files/configs/pki-service/conf/secrets-config.yaml "${OUTPUTDIR}/etc/super/pki-authority-sync/secrets-config.yaml"
@@ -387,6 +397,8 @@ RUN mkdir -p "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants" "${OUTPUT
 RUN ln -s /etc/systemd/system/tdx-collateral.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/tdx-collateral.service"
 RUN ln -s /etc/systemd/system/pki-authority-sync.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/pki-authority-sync.service"
 RUN ln -s /etc/systemd/system/pki-cert-init.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/pki-cert-init.service"
+RUN ln -s /etc/systemd/system/swarm-restore.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/swarm-restore.service"
+RUN ln -s /etc/systemd/system/swarm-restore-rows.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/swarm-restore-rows.service"
 RUN ln -s /etc/systemd/system/pki-vm-measurements.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/pki-vm-measurements.service"
 RUN ln -s /etc/systemd/system/pki-vm-measurements-healthcheck.timer "${OUTPUTDIR}/etc/systemd/system/timers.target.wants/pki-vm-measurements-healthcheck.timer"
 RUN SP_NVIDIA_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_nvidia_service_ordering.sh
@@ -411,6 +423,13 @@ ADD rootfs/tests/test_boot_gate_helpers.sh /buildroot/tests/test_boot_gate_helpe
 RUN chmod 0755 /buildroot/tests/test_sp_boot_attempt.sh /buildroot/tests/test_boot_gate_helpers.sh
 RUN SP_BOOT_ATTEMPT_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_sp_boot_attempt.sh
 RUN SP_BOOT_GATE_HELPERS_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_boot_gate_helpers.sh
+# SUP-1186: the restore ordering contract, run against the INSTALLED rootfs as
+# well as against the tree. The three-phase order is the whole correctness
+# argument of a restore and it lives in unit files, which nothing else here
+# checks after they have been copied.
+ADD rootfs/tests/test_swarm_restore.sh /buildroot/tests/test_swarm_restore.sh
+RUN chmod 0755 /buildroot/tests/test_swarm_restore.sh
+RUN SP_SWARM_RESTORE_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_swarm_restore.sh
 
 ADD rootfs/files/configs/etc/multipath.conf.append /buildroot/files/configs/etc/multipath.conf.append
 ADD rootfs/files/configs/etc/sysctl.conf.append /buildroot/files/configs/etc/sysctl.conf.append

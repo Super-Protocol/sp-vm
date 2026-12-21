@@ -32,9 +32,15 @@ ExecStartPre=/usr/bin/python3 /usr/local/bin/pki-authority/pki_configure_helper.
     --output /etc/swarm/sync-client-config.yaml
 ExecStart=/usr/local/bin/pki-authority-sync.sh
 # A sync that only succeeds after boot has to revive the stack it gated. These
-# three jobs failed with JOB_DEPENDENCY when the boot-time attempt failed, and
+# jobs failed with JOB_DEPENDENCY when the boot-time attempt failed, and
 # Restart= cannot help a unit whose start job never ran.
-ExecStartPost=-/usr/bin/systemctl --no-block start swarm-db.service swarm-node.service swarm-services.service
+#
+# SUP-1186: swarm-restore-rows.service sits behind swarm-db.service the same way,
+# through its own Requires=. This unit is ExecCondition-gated on vm-mode `normal`
+# and the restore one on `restore`, so the two never run on the same boot - but
+# the revival list is about which start jobs DIED, not about which of them this
+# node would have run, and a name that is a no-op costs nothing.
+ExecStartPost=-/usr/bin/systemctl --no-block start swarm-db.service swarm-node.service swarm-restore-rows.service swarm-services.service
 
 [Install]
 WantedBy=multi-user.target
