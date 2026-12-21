@@ -11,8 +11,9 @@ Subcommands (each prints JSON or plain text for cluster.sh to consume):
       Merge one --node argument of `cluster.sh add` over the defaults and print
       the node as JSON.
 
-  render --template DIR --out DIR --node-name NAME --role bootstrap|join
+  render --template DIR --out DIR --node-name NAME --role bootstrap|join|restore
          [--peer IP]... [--ca FILE] [--swarm-domain D] [--pki-domain D]
+         [--restore-swarm-id ID] [--restore-config FILE]
       Copy the provider_config template to DIR and set the node-specific fields
       of swarm/config.yaml. Prints the node's swarm_domain.
 
@@ -187,9 +188,9 @@ def cmd_render(args):
     # swarm_db.bootstrap says which of the two an empty shape means: a node
     # rendered as a join node refuses to create a swarm of its own if its peers
     # and CA ever go missing, instead of silently forking one (SUP-655).
-    if args.role == "bootstrap":
+    if args.role in ("bootstrap", "restore"):
         if args.peer or args.ca:
-            fail("a bootstrap node takes no --peer and no --ca")
+            fail(f"a {args.role} node takes no --peer and no --ca")
         swarm_db["join_addresses"] = []
         swarm_db["bootstrap"] = True
         pki.pop("caBundle", None)
@@ -204,10 +205,55 @@ def cmd_render(args):
         pki["caBundle"] = ca + "\n"
         pki["servers"] = [f"{ip}:{PKI_PORT}" for ip in args.peer]
 
+    # SUP-1186: the `restore` section. Only a restore node carries it, and the
+    # promotion to a join config is what takes it away again.
+    #
+    # Taking it away matters more than putting it there. detect_swarm_pki_state
+    # already gives "this config names an existing swarm" precedence over
+    # everything else, so a promoted config boots `normal` whether or not the
+    # section is still in it - but a config that still says `restore.enabled` on
+    # a node that has finished restoring is a config an operator will one day
+    # read as an instruction. The restore role is one-shot exactly as the
+    # bootstrap role is, and for the same reason.
+    if args.role == "restore":
+        cfg["restore"] = render_restore_section(args)
+    else:
+        cfg.pop("restore", None)
+
     with open(out_config, "w", encoding="utf-8") as f:
         yaml.dump(cfg, f, Dumper=_Dumper, sort_keys=False, default_flow_style=False)
 
     print(cfg.get("swarm_domain") or "")
+
+
+def render_restore_section(args):
+    """The `restore` section for a restore node, from --restore-config plus the id.
+
+    The custodians, the payload store and the threshold are environment-specific
+    and are given as a file rather than as a growing list of flags: this tool
+    renders a config, it does not own the custodian topology. `enabled` and
+    `swarm_id` are set here, because those two are what make THIS node the one
+    that restores and no other, and the runbook's checked precondition is that
+    exactly one node carries them.
+    """
+    section = {}
+    if args.restore_config:
+        with open(args.restore_config, encoding="utf-8") as f:
+            section = yaml.safe_load(f) or {}
+        if not isinstance(section, dict):
+            fail(f"{args.restore_config}: the restore section must be a mapping")
+
+    if not args.restore_swarm_id and not section.get("swarm_id"):
+        fail("a restore node needs --restore-swarm-id (or a swarm_id in --restore-config)")
+
+    section["enabled"] = True
+    if args.restore_swarm_id:
+        section["swarm_id"] = args.restore_swarm_id
+    if not section.get("store"):
+        fail("a restore node needs a 'store' in --restore-config: there is nothing to fetch the payload from")
+    if not section.get("custodians"):
+        fail("a restore node needs 'custodians' in --restore-config: there is nothing to unwrap the data key with")
+    return section
 
 
 def cmd_check_ca(args):
@@ -244,11 +290,13 @@ def main():
     p.add_argument("--template", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--node-name", required=True)
-    p.add_argument("--role", required=True, choices=("bootstrap", "join"))
+    p.add_argument("--role", required=True, choices=("bootstrap", "join", "restore"))
     p.add_argument("--peer", action="append", default=[])
     p.add_argument("--ca")
     p.add_argument("--swarm-domain")
     p.add_argument("--pki-domain")
+    p.add_argument("--restore-swarm-id")
+    p.add_argument("--restore-config", help="YAML with the restore store, custodians and threshold")
     p.set_defaults(func=cmd_render)
 
     p = sub.add_parser("check-ca")

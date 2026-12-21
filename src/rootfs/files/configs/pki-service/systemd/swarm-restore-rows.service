@@ -1,0 +1,40 @@
+[Unit]
+Description=Write the restored swarm secrets into SwarmDB (phase C)
+# SUP-1186: phase C of a restore, and the window it runs in is the only one it
+# can run in. The rows need a database, so it is After=swarm-db.service; and
+# 00-initialize-secrets.sh - the first launcher swarm-services runs - has to
+# find them already there so it generates nothing, so swarm-services.service
+# carries Wants=/After= on this unit.
+#
+# Requires=, not just After=: a restore that silently skipped the row write
+# would leave the swarm with a restored PKI chain and freshly minted plugin
+# secrets, which is worse than not restoring at all.
+After=swarm-db.service
+Requires=swarm-db.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The writes are local - swarm-db is on 127.0.0.1 - so the budget only has to
+# cover a database that has just started and is still catching up. The limit
+# covers the runner's 240s cap plus SIGKILL grace.
+TimeoutStartSec=300
+Restart=on-failure
+RestartSec=30
+ExecCondition=/bin/bash -c '[[ "$(head -n1 /etc/swarm/swarm-vm-mode 2>/dev/null | tr -d "[:space:]")" == "restore" ]]'
+ExecStart=/usr/local/bin/sp-boot-attempt.sh \
+    --unit swarm-restore-rows.service \
+    --timeout 240 \
+    --action "Writing the restored swarm secrets into SwarmDB" \
+    --impact "The PKI chain was restored but the remaining swarm secrets were" \
+    --impact "not written, so the service launchers behind this unit would mint" \
+    --impact "new ones and every external backup sealed with the old ones would" \
+    --impact "become unreachable. swarm-services.service stays blocked." \
+    --detail "staged:    /run/swarm-restore/secrets.json" \
+    --detail "gate:      /run/swarm-restore/ok" \
+    --detail "database:  127.0.0.1:3306 swarmdb" \
+    -- /usr/local/bin/swarm-restore-rows.sh
+
+[Install]
+WantedBy=multi-user.target

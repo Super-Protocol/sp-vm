@@ -64,6 +64,11 @@ gate_units=(
     pki-vm-mode.service
     pki-authority-sync.service
     tdx-collateral.service
+    # SUP-1186: the two phases of a sealed restore. Both talk to something that
+    # can be slow before it is broken - a payload store, k custodians, a
+    # just-started database - which is the shape this family exists for.
+    swarm-restore.service
+    swarm-restore-rows.service
 )
 
 # --- tree-wide: the shape itself must be gone ---

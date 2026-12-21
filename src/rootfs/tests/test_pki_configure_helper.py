@@ -2156,5 +2156,367 @@ class RootNetworkIdRendering(unittest.TestCase):
         return next(c for c in rendered["certificates"] if c["certRole"] == "root")
 
 
+# --- SUP-1186: the restore mode ---------------------------------------------
+#
+# A restore is the one boot where the node has been told that an entire swarm is
+# gone and that it is the node bringing it back. Two kinds of mistake are fatal
+# and neither is visible without a real power-off, so both are pinned here:
+# restoring when the node should have enrolled (a second ring on the same chain),
+# and generating when the node should have restored (a second, unrelated swarm
+# that no existing node can join).
+
+
+def restore_section(**overrides):
+    section = {
+        "enabled": True,
+        "swarm_id": "swarm-global-id",
+        "store": {"backend": "s3", "bucket": "payloads"},
+        "custodians": [
+            {"backend": "sp-attested-key-service", "endpoint": "https://ks.example"},
+            {"backend": "azure-skr", "key_id": "https://v.managedhsm.azure.net/keys/k"},
+        ],
+        "threshold": {"k": 2, "n": 3},
+    }
+    section.update(overrides)
+    return {key: value for key, value in section.items() if value is not None}
+
+
+def restore_config(*, peers=False, bootstrap=True, **overrides):
+    config_data = config(bootstrap=bootstrap, **(FULL_PEER_INFO if peers else {}))
+    config_data["restore"] = restore_section(**overrides)
+    return config_data
+
+
+class RestoreModeDecision(unittest.TestCase):
+    def test_no_peer_info_and_restore_enabled_restores(self):
+        self.assertEqual(helper.detect_swarm_pki_state(restore_config()), "restore")
+
+    def test_peer_info_wins_over_the_restore_declaration(self):
+        # The same precedence rule that ends the bootstrap role ends the restore
+        # role: once this node's config names the swarm it just restored, its
+        # next boot enrols. Without this a restored node would unseal the payload
+        # again on every reboot and write a second ring's worth of rows.
+        self.assertEqual(
+            helper.detect_swarm_pki_state(restore_config(peers=True)), "normal"
+        )
+
+    def test_restore_disabled_still_creates_a_swarm(self):
+        self.assertEqual(
+            helper.detect_swarm_pki_state(restore_config(enabled=False)), "init"
+        )
+
+    def test_no_restore_section_is_unchanged(self):
+        self.assertEqual(helper.detect_swarm_pki_state(config(bootstrap=True)), "init")
+
+    def test_restore_with_bootstrap_refused_is_a_config_error(self):
+        with self.assertRaises(ValueError) as error:
+            helper.detect_swarm_pki_state(restore_config(bootstrap=False))
+        self.assertIn("'swarm_db.bootstrap' is false", str(error.exception))
+
+    def test_restore_without_a_bootstrap_declaration_restores(self):
+        # The `init` path warns here, because an undeclared bootstrap on a node
+        # that already created a swarm generates a second chain. A restore says
+        # in so many words which swarm it is bringing back, so there is nothing
+        # to guess and nothing to warn about.
+        self.assertEqual(
+            helper.detect_swarm_pki_state(restore_config(bootstrap="absent")), "restore"
+        )
+
+    def test_restore_cannot_be_combined_with_ca_discovery(self):
+        config_data = restore_config(bootstrap="absent")
+        config_data["swarm_db"].pop("bootstrap", None)
+        config_data["swarm_db"]["peers"] = ["10.0.0.10"]
+        config_data["pki_authority"]["caDiscovery"] = "peers"
+        config_data["pki_authority"].pop("caBundle", None)
+        config_data["pki_authority"].pop("servers", None)
+        with self.assertRaises(ValueError) as error:
+            helper.detect_swarm_pki_state(config_data)
+        self.assertIn("caDiscovery", str(error.exception))
+
+
+class ReadRestoreSection(unittest.TestCase):
+    def test_absent_section_is_none(self):
+        self.assertIsNone(helper.read_restore(config(bootstrap=True)))
+
+    def test_defaults(self):
+        restore = helper.read_restore(restore_config(threshold=None))
+        self.assertEqual(restore["min_version"], 0)
+        self.assertEqual(restore["root_fingerprint"], "")
+        self.assertIs(restore["allow_new_swarm"], False)
+        # Two custodians and no threshold means both of them, which is the only
+        # reading that does not quietly weaken the configuration.
+        self.assertEqual(restore["threshold"], {"k": 2, "n": 2})
+
+    def test_an_unknown_key_is_rejected(self):
+        with self.assertRaises(ValueError) as error:
+            helper.read_restore(restore_config(custodian="typo"))
+        self.assertIn("'custodian'", str(error.exception))
+
+    def test_enabled_requires_the_fields_that_name_what_to_restore(self):
+        for field in ("swarm_id", "store", "custodians"):
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError) as error:
+                    helper.read_restore(restore_config(**{field: None}))
+                self.assertIn(f"restore.{field}", str(error.exception))
+
+    def test_a_disabled_section_is_still_type_checked(self):
+        with self.assertRaises(ValueError):
+            helper.read_restore(
+                restore_config(enabled=False, min_version="newest")
+            )
+
+    def test_a_disabled_section_may_be_incomplete(self):
+        restore = helper.read_restore(
+            restore_config(enabled=False, swarm_id=None, store=None, custodians=None)
+        )
+        self.assertIs(restore["enabled"], False)
+
+    def test_the_global_id_must_name_the_swarm_being_restored(self):
+        config_data = restore_config()
+        config_data["global_id"] = "a-different-swarm"
+        with self.assertRaises(ValueError) as error:
+            helper.read_restore(config_data)
+        self.assertIn("global_id", str(error.exception))
+
+    def test_a_matching_global_id_is_accepted(self):
+        config_data = restore_config()
+        config_data["global_id"] = "swarm-global-id"
+        self.assertEqual(
+            helper.read_restore(config_data)["swarm_id"], "swarm-global-id"
+        )
+
+    def test_a_config_without_a_global_id_is_accepted(self):
+        # Not every provider config carries one, and the restore does not need
+        # it: it is the write 00-initialize-secrets.sh makes from it that has to
+        # agree, and a config that makes no claim cannot disagree.
+        self.assertIsNotNone(helper.read_restore(restore_config()))
+
+    def test_an_unknown_store_backend_is_rejected(self):
+        with self.assertRaises(ValueError) as error:
+            helper.read_restore(restore_config(store={"backend": "dropbox"}))
+        self.assertIn("restore.store.backend", str(error.exception))
+
+    def test_a_duplicate_custodian_backend_is_rejected(self):
+        # Two entries for one backend would both be asked for the same share, so
+        # the k-of-n count would overstate how many independent parties have to
+        # agree - which is the entire security claim of the scheme.
+        with self.assertRaises(ValueError) as error:
+            helper.read_restore(
+                restore_config(
+                    custodians=[{"backend": "azure-skr"}, {"backend": "azure-skr"}]
+                )
+            )
+        self.assertIn("twice", str(error.exception))
+
+    def test_k_cannot_exceed_n(self):
+        with self.assertRaises(ValueError) as error:
+            helper.read_restore(restore_config(threshold={"k": 3, "n": 2}))
+        self.assertIn("cannot exceed", str(error.exception))
+
+    def test_n_cannot_be_smaller_than_the_configured_custodians(self):
+        with self.assertRaises(ValueError) as error:
+            helper.read_restore(restore_config(threshold={"k": 1, "n": 1}))
+        self.assertIn("threshold.n", str(error.exception))
+
+    def test_n_may_exceed_the_configured_custodians(self):
+        # An offline Shamir share held by a person is one of the n and is not
+        # reachable from a config.
+        restore = helper.read_restore(restore_config(threshold={"k": 2, "n": 5}))
+        self.assertEqual(restore["threshold"], {"k": 2, "n": 5})
+
+    def test_min_version_must_be_a_non_negative_integer(self):
+        for bad in (-1, True, "3", 1.5):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    helper.read_restore(restore_config(min_version=bad))
+
+    def test_the_root_pin_is_normalised_to_the_verifier_spelling(self):
+        # tee-pki compares X509Certificate.fingerprint256, which is
+        # colon-separated uppercase hex. An operator copying a fingerprint out of
+        # openssl or a browser gets a different spelling of the same bytes, and a
+        # pin that silently never matches is worse than no pin.
+        digest = "ab" * 32
+        expected = ":".join(["AB"] * 32)
+        for spelling in (digest, digest.upper(), expected, expected.lower()):
+            with self.subTest(spelling=spelling):
+                restore = helper.read_restore(restore_config(root_fingerprint=spelling))
+                self.assertEqual(restore["root_fingerprint"], expected)
+
+    def test_a_root_pin_that_is_not_a_sha256_digest_is_rejected(self):
+        for bad in ("deadbeef", "zz" * 32, "ab" * 31):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as error:
+                    helper.read_restore(restore_config(root_fingerprint=bad))
+                self.assertIn("root_fingerprint", str(error.exception))
+
+
+class RestoreTemplate(unittest.TestCase):
+    """The reduced cert-gen config a restore boot renders.
+
+    Derived from the shipped generation template rather than being a second
+    file, so these tests run against the template the image actually ships.
+    """
+
+    def setUp(self):
+        self.template = yaml.safe_load(TEMPLATE_PATH.read_text(encoding="utf-8"))
+        self.rendered = helper.restore_template(copy.deepcopy(self.template))
+        self.by_id = {cert["id"]: cert for cert in self.rendered["certificates"]}
+
+    def test_every_ca_is_imported_and_nothing_is_generated(self):
+        roles = {
+            cert["id"]: cert["certRole"] for cert in self.template["certificates"]
+        }
+        for cert_id, role in roles.items():
+            with self.subTest(cert=cert_id):
+                if role == "endentity":
+                    self.assertEqual(self.by_id[cert_id]["certRole"], "endentity")
+                else:
+                    self.assertEqual(self.by_id[cert_id]["certRole"], "existing")
+
+    def test_the_import_path_is_where_the_chain_was_generated_to(self):
+        # And therefore where swarm-restore.service writes the restored PEMs and
+        # where 00-initialize-secrets.sh reads them from. One value, three
+        # readers, taken from the template so it cannot drift.
+        for cert in self.template["certificates"]:
+            if cert["certRole"] == "endentity":
+                continue
+            with self.subTest(cert=cert["id"]):
+                self.assertEqual(
+                    self.by_id[cert["id"]]["importPath"], cert["outputPath"]
+                )
+
+    def test_the_signer_graph_is_carried_over(self):
+        for cert in self.template["certificates"]:
+            if cert["certRole"] != "subroot":
+                continue
+            with self.subTest(cert=cert["id"]):
+                self.assertEqual(self.by_id[cert["id"]]["signer"], cert["signer"])
+
+    def test_an_imported_root_declares_no_signer(self):
+        for cert in self.template["certificates"]:
+            if cert["certRole"] != "root":
+                continue
+            with self.subTest(cert=cert["id"]):
+                self.assertNotIn("signer", self.by_id[cert["id"]])
+
+    def test_imported_entries_carry_no_generation_parameters(self):
+        # certParams, outputPath, ownChallenge, networkType and networkID all
+        # describe how a certificate would be MADE. On a restore every one of
+        # them is already fixed in the certificate being imported, and a second
+        # answer in the config is a second answer that can disagree - which for
+        # networkType would mean downgrading a trusted swarm on restore.
+        for cert in self.rendered["certificates"]:
+            if cert["certRole"] != "existing":
+                continue
+            with self.subTest(cert=cert["id"]):
+                self.assertEqual(
+                    set(cert), {"id", "certRole", "certType", "importPath"}
+                    if "signer" not in cert
+                    else {"id", "certRole", "certType", "importPath", "signer"},
+                )
+
+    def test_the_node_certificate_entry_is_passed_through_untouched(self):
+        vm = next(c for c in self.template["certificates"] if c["certRole"] == "endentity")
+        self.assertEqual(self.by_id[vm["id"]], vm)
+
+    def test_a_template_with_no_end_entity_is_rejected(self):
+        template = copy.deepcopy(self.template)
+        template["certificates"] = [
+            cert for cert in template["certificates"] if cert["certRole"] != "endentity"
+        ]
+        with self.assertRaises(ValueError) as error:
+            helper.restore_template(template)
+        self.assertIn("end-entity", str(error.exception))
+
+    def test_a_template_with_no_ca_is_rejected(self):
+        template = copy.deepcopy(self.template)
+        template["certificates"] = [
+            cert for cert in template["certificates"] if cert["certRole"] == "endentity"
+        ]
+        with self.assertRaises(ValueError) as error:
+            helper.restore_template(template)
+        self.assertIn("at least one CA", str(error.exception))
+
+    def test_a_ca_without_an_output_path_is_rejected(self):
+        template = copy.deepcopy(self.template)
+        template["certificates"][0].pop("outputPath")
+        with self.assertRaises(ValueError) as error:
+            helper.restore_template(template)
+        self.assertIn("outputPath", str(error.exception))
+
+
+class ConfigureInRestoreMode(unittest.TestCase):
+    """`configure --mode restore` must never mint a swarm key.
+
+    generate_swarm_key() skips an existing file, so the restored key survives it
+    - but the file being ABSENT on a restore boot is not a case to paper over by
+    minting one. That key encrypts memberlist gossip: a fresh one here and this
+    node's ring runs on a key no other node of the swarm holds, which is the
+    exact fork the three-phase ordering exists to prevent.
+    """
+
+    def _configure(self, mode: str, *, swarm_key: str | None):
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "swarm.key"
+            if swarm_key is not None:
+                key_path.write_text(swarm_key, encoding="utf-8")
+            template_path = Path(tmp) / "template.yaml"
+            template_path.write_text(
+                TEMPLATE_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            output_path = Path(tmp) / "cert-gen-config.yaml"
+
+            original_detect = helper.detect_network_type
+            original_key_file = helper.SWARM_KEY_FILE
+            original_generate = helper.generate_swarm_key
+            helper.detect_network_type = lambda: "untrusted"
+            # require_restored_swarm_key resolves this at call time, so the
+            # restore path below runs the real guard. generate_swarm_key still
+            # binds the path into its signature, so the init path gets a stand-in
+            # that writes where this test can see it - which is the assertion
+            # that matters here: whether the generator is reached at all.
+            helper.SWARM_KEY_FILE = str(key_path)
+            helper.generate_swarm_key = lambda: key_path.write_text(
+                "generated", encoding="utf-8"
+            )
+            try:
+                code = helper.run_configure(template_path, output_path, mode)
+            finally:
+                helper.detect_network_type = original_detect
+                helper.SWARM_KEY_FILE = original_key_file
+                helper.generate_swarm_key = original_generate
+
+            rendered = (
+                yaml.safe_load(output_path.read_text(encoding="utf-8"))
+                if output_path.exists()
+                else None
+            )
+            return code, rendered, key_path.exists()
+
+    def test_restore_mode_renders_the_import_template(self):
+        code, rendered, _ = self._configure("restore", swarm_key="deadbeef")
+        self.assertEqual(code, 0)
+        roles = {cert["certRole"] for cert in rendered["certificates"]}
+        self.assertEqual(roles, {"existing", "endentity"})
+
+    def test_restore_mode_refuses_when_the_swarm_key_was_not_restored(self):
+        code, rendered, key_exists = self._configure("restore", swarm_key=None)
+        self.assertEqual(code, 1)
+        self.assertIsNone(rendered)
+        self.assertFalse(key_exists, "a restore must not mint a swarm key")
+
+    def test_restore_mode_refuses_an_empty_swarm_key(self):
+        code, _, _ = self._configure("restore", swarm_key="  \n")
+        self.assertEqual(code, 1)
+
+    def test_init_mode_still_generates_the_key_and_the_chain(self):
+        code, rendered, key_exists = self._configure("init", swarm_key=None)
+        self.assertEqual(code, 0)
+        self.assertTrue(key_exists)
+        self.assertNotIn(
+            "existing", {cert["certRole"] for cert in rendered["certificates"]}
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

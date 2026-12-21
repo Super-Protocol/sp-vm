@@ -1,0 +1,49 @@
+[Unit]
+Description=Sealed restore of the swarm secrets (phase A)
+# SUP-1186: phase A of a restore. It runs before pki-cert-init.service, which is
+# pulled in by the Wants=/After= on THAT unit rather than by a Before= here -
+# see the comment on pki-cert-init.service. tdx-collateral.service is required
+# for the same reason pki-cert-init needs it: unwrapping a share means presenting
+# this node's attestation evidence, and that needs quote collateral.
+After=network-online.target tdx-collateral.service pki-vm-mode.service
+Wants=network-online.target
+Requires=tdx-collateral.service pki-vm-mode.service
+# SUP-375: retry forever, but never faster than RestartSec.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# One bounded attempt per start, as everywhere else on this path. The budget is
+# wider than pki-cert-init's because a restore is the one step that talks to a
+# payload store and to k custodians over the network, each of which can be slow
+# before it is broken. The limit covers the whole start phase - the runner's 540s
+# cap plus up to 10s of SIGKILL grace - which leaves ~50s of headroom, and the
+# runner must be the one that gives up first: systemd kills the whole cgroup
+# here, and a killed script publishes no verdict.
+TimeoutStartSec=600
+Restart=on-failure
+RestartSec=60
+ExecCondition=/bin/bash -c '[[ "$(head -n1 /etc/swarm/swarm-vm-mode 2>/dev/null | tr -d "[:space:]")" == "restore" ]]'
+# Offline only, exactly as pki-cert-init.service does it. QPL's libcurl reads
+# this path and does not honor CURL_CA_BUNDLE. The bind is private to this
+# service, so the guest system trust store is unchanged and Node keeps its own
+# CA store.
+BindReadOnlyPaths=-/etc/swarm/pccs-qpl-bundle.pem:/etc/ssl/certs/ca-certificates.crt
+ExecStart=/usr/local/bin/sp-boot-attempt.sh \
+    --unit swarm-restore.service \
+    --timeout 540 \
+    --action "Sealed restore of this swarm's secrets from the payload store" \
+    --impact "This node was told to restore an existing swarm and could not." \
+    --impact "pki-cert-init.service will generate NOTHING rather than create a" \
+    --impact "second, unrelated chain, so the whole stack behind it stays down" \
+    --impact "until the payload store and the custodians are reachable." \
+    --detail "config:    /sp/swarm/config.yaml ('restore' section)" \
+    --detail "key:       /etc/swarm/swarm.key" \
+    --detail "chain:     /etc/super/certs/swarm-init/" \
+    --detail "staged:    /run/swarm-restore/secrets.json" \
+    --detail "gate:      /run/swarm-restore/ok" \
+    -- /usr/local/bin/swarm-restore.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -3,6 +3,15 @@ Description=Run Swarm setup scripts from /etc/swarm-service-launchers
 After=network-online.target swarm-db.service pki-cert-init.service swarm-images-load.service
 Wants=network-online.target pki-cert-init.service
 Requires=swarm-db.service swarm-images-load.service
+# SUP-1186: on a restore boot the restored rows must already be in SwarmDB when
+# 00-initialize-secrets.sh runs, or it mints new ones over them. A bare Before=
+# on swarm-restore-rows.service would order nothing: swarm-init.service starts
+# this unit with `systemctl --no-block start`, so a Before= from a unit outside
+# that transaction has nothing to order against. Wants=/After= here pulls phase
+# C into the transaction and orders it; on a non-restore boot its ExecCondition
+# makes it go inactive with Result=success, satisfying both.
+Wants=swarm-restore-rows.service
+After=swarm-restore-rows.service
 ConditionPathExists=/etc/swarm-service-launchers
 
 [Service]

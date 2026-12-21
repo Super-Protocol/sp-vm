@@ -27,6 +27,10 @@ import unittest
 SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI_PATH = os.path.join(SCRIPTS_DIR, "swarm-cli.py")
 INITIALIZE_SECRETS_PATH = os.path.join(SCRIPTS_DIR, "00-initialize-secrets.sh")
+RESTORE_ROWS_PATH = os.path.join(
+    os.path.dirname(SCRIPTS_DIR),
+    "rootfs/files/configs/usr/local/bin/swarm-restore-rows.sh",
+)
 
 
 def load_cli():
@@ -55,6 +59,18 @@ class SwarmCliTestCase(unittest.TestCase):
         with self.engine.begin() as conn:
             conn.execute(text("CREATE TABLE SwarmSecrets (id TEXT PRIMARY KEY, value TEXT)"))
             conn.execute(text("CREATE TABLE SwarmIdPointer (id TEXT PRIMARY KEY, value TEXT)"))
+            # SUP-1186: the two tables the restore path records itself in. Column
+            # names follow libs/swarm-db's NodeProperty and Measurement entities,
+            # because an INSERT that names a column SwarmDB does not have fails on
+            # the node and nowhere else.
+            conn.execute(text(
+                "CREATE TABLE NodeProperties (id TEXT PRIMARY KEY, node TEXT, name TEXT,"
+                " value TEXT, created_ts TEXT, updated_ts TEXT, deleted_ts TEXT)"
+            ))
+            conn.execute(text(
+                "CREATE TABLE Measurements (id TEXT PRIMARY KEY, type TEXT, node TEXT,"
+                " target_node TEXT, value TEXT, updated_ts TEXT, deleted_ts TEXT)"
+            ))
 
         original = swarm_cli.create_engine_from_env
         swarm_cli.create_engine_from_env = lambda db: self.engine
@@ -137,6 +153,121 @@ class CreateSwarmIdPointerTest(SwarmCliTestCase):
         self.assertEqual(self.stored("SwarmIdPointer", "global_id"), "g1")
 
 
+class CreateNodePropertiesTest(SwarmCliTestCase):
+    """SUP-1186: the restore result as a node property (R9).
+
+    A restoring node has no swarm-node worker yet - the restore happens before
+    any plugin runs - so the channel that normally carries these values does not
+    exist at that point, and phase C of the restore is the earliest anything can
+    be published at all.
+    """
+
+    def row(self, id_value):
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                self._text("SELECT * FROM NodeProperties WHERE id = :id"), {"id": id_value}
+            ).mappings().first()
+        return None if row is None else dict(row)
+
+    def test_the_id_follows_the_entity_convention(self):
+        code, _ = self.run_cli(
+            "create", "NodeProperties", "--node", "node-1",
+            "--name", "sealed_backup_last_restore", "--value", "v42@1766300000000:ok",
+        )
+        self.assertEqual(code, 0)
+        row = self.row("node-1:sealed_backup_last_restore")
+        self.assertIsNotNone(row, "the primary key must be '<node>:<name>'")
+        self.assertEqual(row["node"], "node-1")
+        self.assertEqual(row["name"], "sealed_backup_last_restore")
+        self.assertEqual(row["value"], "v42@1766300000000:ok")
+
+    def test_the_timestamps_are_filled_in(self):
+        self.run_cli(
+            "create", "NodeProperties", "--node", "node-1", "--name", "p",
+            "--value", "v", "--ts", "1766300000000",
+        )
+        row = self.row("node-1:p")
+        self.assertEqual(row["created_ts"], "1766300000000")
+        self.assertEqual(row["updated_ts"], "1766300000000")
+
+    def test_a_rerun_keeps_the_stored_value(self):
+        self.run_cli("create", "NodeProperties", "--node", "n", "--name", "p", "--value", "FIRST")
+        code, _ = self.run_cli(
+            "create", "NodeProperties", "--node", "n", "--name", "p", "--value", "SECOND"
+        )
+        self.assertEqual(code, 0, "a rerun must succeed, not fail on the duplicate key")
+        self.assertEqual(self.row("n:p")["value"], "FIRST")
+
+    def test_node_name_and_value_are_required(self):
+        for argv in (
+            ("create", "NodeProperties", "--name", "p", "--value", "v"),
+            ("create", "NodeProperties", "--node", "n", "--value", "v"),
+            ("create", "NodeProperties", "--node", "n", "--name", "p"),
+        ):
+            with self.subTest(argv=argv):
+                code, _ = self.run_cli(*argv)
+                self.assertEqual(code, 1)
+
+
+class CreateMeasurementsTest(SwarmCliTestCase):
+    """SUP-1186: the restore as a timestamped audit row (R10).
+
+    The timestamp is part of the id, which is what makes a create-only table on
+    a last-writer-wins store behave as a log: no id is ever written twice, so
+    LWW never fires and a second restore appends instead of overwriting.
+    """
+
+    def ids(self):
+        with self.engine.connect() as conn:
+            return [
+                row[0]
+                for row in conn.execute(self._text("SELECT id FROM Measurements ORDER BY id"))
+            ]
+
+    def test_the_timestamp_is_part_of_the_id(self):
+        code, _ = self.run_cli(
+            "create", "Measurements", "--node", "node-1",
+            "--measurement_type", "sealed_backup", "--ts", "1766300000000",
+            "--value", '{"version": 42}',
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.ids(), ["node-1:sealed_backup:1766300000000"])
+
+    def test_a_second_restore_appends_rather_than_overwriting(self):
+        for ts in ("1766300000000", "1766400000000"):
+            self.run_cli(
+                "create", "Measurements", "--node", "node-1",
+                "--measurement_type", "sealed_backup", "--ts", ts, "--value", f"at-{ts}",
+            )
+        self.assertEqual(
+            self.ids(),
+            ["node-1:sealed_backup:1766300000000", "node-1:sealed_backup:1766400000000"],
+        )
+
+    def test_a_self_measurement_targets_itself(self):
+        self.run_cli(
+            "create", "Measurements", "--node", "node-1",
+            "--measurement_type", "sealed_backup", "--ts", "1", "--value", "v",
+        )
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                self._text("SELECT node, target_node, type FROM Measurements")
+            ).mappings().first()
+        self.assertEqual(row["node"], "node-1")
+        self.assertEqual(row["target_node"], "node-1")
+        self.assertEqual(row["type"], "sealed_backup")
+
+    def test_node_type_and_value_are_required(self):
+        for argv in (
+            ("create", "Measurements", "--measurement_type", "t", "--value", "v"),
+            ("create", "Measurements", "--node", "n", "--value", "v"),
+            ("create", "Measurements", "--node", "n", "--measurement_type", "t"),
+        ):
+            with self.subTest(argv=argv):
+                code, _ = self.run_cli(*argv)
+                self.assertEqual(code, 1)
+
+
 class DispatchTest(unittest.TestCase):
     """
     The guard in ensure_secret short-circuits on the CLI's exit code, so a
@@ -153,6 +284,31 @@ class DispatchTest(unittest.TestCase):
             re.findall(r'swarm-cli\.py"?\s+(create|get)\s+(\w+)', script)
         )
         self.assertTrue(issued, "found no swarm-cli.py invocations to check")
+
+        for action, entity in sorted(issued):
+            with self.subTest(command=f"{action} {entity}"):
+                self.assertIn(f"{action}:{entity}", swarm_cli.COMMANDS)
+
+    def test_every_command_the_restore_script_issues_is_dispatched(self):
+        # SUP-1186: the same fail-open trap, reached from the restore path. Phase
+        # C probes with `get SwarmSecrets` before every write, and a command the
+        # dispatcher does not answer exits 1 - which the script reads as "no row
+        # yet" and writes over whatever is there.
+        with open(RESTORE_ROWS_PATH, encoding="utf-8") as handle:
+            script = handle.read()
+
+        issued = set(re.findall(r'swarm_cli"?\s+(create|get)\s+(\w+)', script))
+        # Named rather than only counted: a refactor that stopped matching the
+        # pattern would otherwise turn this test into a tautology.
+        self.assertEqual(
+            issued,
+            {
+                ("get", "SwarmSecrets"),
+                ("create", "SwarmSecrets"),
+                ("create", "NodeProperties"),
+                ("create", "Measurements"),
+            },
+        )
 
         for action, entity in sorted(issued):
             with self.subTest(command=f"{action} {entity}"):
