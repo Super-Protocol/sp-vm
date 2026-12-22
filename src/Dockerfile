@@ -423,13 +423,6 @@ ADD rootfs/tests/test_boot_gate_helpers.sh /buildroot/tests/test_boot_gate_helpe
 RUN chmod 0755 /buildroot/tests/test_sp_boot_attempt.sh /buildroot/tests/test_boot_gate_helpers.sh
 RUN SP_BOOT_ATTEMPT_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_sp_boot_attempt.sh
 RUN SP_BOOT_GATE_HELPERS_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_boot_gate_helpers.sh
-# SUP-1186: the restore ordering contract, run against the INSTALLED rootfs as
-# well as against the tree. The three-phase order is the whole correctness
-# argument of a restore and it lives in unit files, which nothing else here
-# checks after they have been copied.
-ADD rootfs/tests/test_swarm_restore.sh /buildroot/tests/test_swarm_restore.sh
-RUN chmod 0755 /buildroot/tests/test_swarm_restore.sh
-RUN SP_SWARM_RESTORE_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_swarm_restore.sh
 
 ADD rootfs/files/configs/etc/multipath.conf.append /buildroot/files/configs/etc/multipath.conf.append
 ADD rootfs/files/configs/etc/sysctl.conf.append /buildroot/files/configs/etc/sysctl.conf.append
@@ -501,6 +494,21 @@ ADD rootfs/files/configs/etc/systemd/system/swarm-services.service ${OUTPUTDIR}/
 ADD rootfs/files/configs/usr/local/bin/swarm-services.sh ${OUTPUTDIR}/usr/local/bin/swarm-services.sh
 RUN chmod +x ${OUTPUTDIR}/usr/local/bin/swarm-services.sh
 RUN ln -sf /etc/systemd/system/swarm-services.service "${OUTPUTDIR}/etc/systemd/system/multi-user.target.wants/swarm-services.service"
+# SUP-1186: the restore ordering contract, run against the INSTALLED rootfs as
+# well as against the tree. The three-phase order is the whole correctness
+# argument of a restore and it lives in unit files, which nothing else here
+# checks after they have been copied. It has to run after swarm-db.service,
+# swarm-init.service, swarm-services.service and the launchers are in the
+# rootfs: those are the units the contract names, and they are copied later
+# than the PKI restore units above.
+#
+# UNITS_ONLY: the rest of the suite executes the restore scripts, which read
+# JSON and YAML through python3. The builder has neither python3 nor PyYAML.
+ADD rootfs/tests/test_swarm_restore.sh /buildroot/tests/test_swarm_restore.sh
+RUN chmod 0755 /buildroot/tests/test_swarm_restore.sh
+RUN SP_SWARM_RESTORE_TEST_INSTALLED_ROOT="${OUTPUTDIR}" \
+    SP_SWARM_RESTORE_TEST_UNITS_ONLY=1 \
+    /buildroot/tests/test_swarm_restore.sh
 
 # Enable interactive serial console login only for debug builds.
 RUN if [ "$SP_VM_BUILD_TYPE" = "debug" ]; then \
