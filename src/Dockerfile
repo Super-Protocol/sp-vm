@@ -501,9 +501,14 @@ RUN ln -sf /etc/systemd/system/swarm-services.service "${OUTPUTDIR}/etc/systemd/
 # swarm-init.service, swarm-services.service and the launchers are in the
 # rootfs: those are the units the contract names, and they are copied later
 # than the PKI restore units above.
+#
+# UNITS_ONLY: the rest of the suite executes the restore scripts, which read
+# JSON and YAML through python3. The builder has neither python3 nor PyYAML.
 ADD rootfs/tests/test_swarm_restore.sh /buildroot/tests/test_swarm_restore.sh
 RUN chmod 0755 /buildroot/tests/test_swarm_restore.sh
-RUN SP_SWARM_RESTORE_TEST_INSTALLED_ROOT="${OUTPUTDIR}" /buildroot/tests/test_swarm_restore.sh
+RUN SP_SWARM_RESTORE_TEST_INSTALLED_ROOT="${OUTPUTDIR}" \
+    SP_SWARM_RESTORE_TEST_UNITS_ONLY=1 \
+    /buildroot/tests/test_swarm_restore.sh
 
 # Enable interactive serial console login only for debug builds.
 RUN if [ "$SP_VM_BUILD_TYPE" = "debug" ]; then \

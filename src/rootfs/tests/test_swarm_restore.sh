@@ -25,6 +25,13 @@
 #      00-initialize-secrets.sh expects, and imported under the ids the cert-gen
 #      template declares. Four hand-maintained copies of one list is three too
 #      many to trust.
+#
+# The image builder runs only the unit half (`SP_SWARM_RESTORE_TEST_UNITS_ONLY`):
+# that is the part that has to see the copied files, and it needs bash alone.
+# The script half executes pki-cert-init, swarm-restore and the helper, which
+# read JSON and YAML through python3. The builder has neither python3 nor
+# PyYAML - the guest gets them much later - so that half runs from
+# rootfs-tests.yml, where python3 is present.
 
 set -uo pipefail
 
@@ -193,6 +200,13 @@ for mode in init restore normal "" missing; do
     esac
 done
 pass
+
+# The image builder can stop here: everything below executes the restore
+# scripts, and those scripts need python3.
+if [[ -n "${SP_SWARM_RESTORE_TEST_UNITS_ONLY:-}" ]]; then
+    echo "PASS: ${checks} restore unit-ordering contracts hold"
+    exit 0
+fi
 
 # --- 2. fail closed --------------------------------------------------------
 
