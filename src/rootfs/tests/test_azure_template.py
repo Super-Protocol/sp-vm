@@ -448,9 +448,35 @@ class AzureTemplateTestCase(unittest.TestCase):
             "300 GB of Premium SSD is a P20, where swarm-images-load took 149-184 s of its 840 s cap; a P10 has a quarter of the IOPS and is unmeasured",
         )
         vm = self.one_resource(self.nested_template, "Microsoft.Compute/virtualMachines")
-        data_disk = vm["properties"]["storageProfile"]["dataDisks"][0]
+        parameters = {
+            "nodeNames": ["swarm-node-1"],
+            "stateDiskSizeGb": 300,
+            "dataDiskSizeGb": 0,
+        }
+        data_disks = arm.evaluate(
+            vm["properties"]["storageProfile"]["dataDisks"],
+            parameters,
+            copy_index=0,
+        )
+        self.assertEqual(len(data_disks), 1, "the default one-click node still has only the state disk")
+        data_disk = data_disks[0]
+        self.assertEqual(data_disk["lun"], 0)
         self.assertEqual(data_disk["managedDisk"]["storageAccountType"], "Premium_LRS")
-        self.assertEqual(data_disk["diskSizeGB"], "[parameters('stateDiskSizeGb')]")
+        self.assertEqual(data_disk["diskSizeGB"], 300)
+
+        osd_disks = arm.evaluate(
+            vm["properties"]["storageProfile"]["dataDisks"],
+            {**parameters, "dataDiskSizeGb": 64},
+            copy_index=0,
+        )
+        self.assertEqual(len(osd_disks), 2)
+        self.assertEqual(osd_disks[1]["lun"], 1)
+        self.assertEqual(osd_disks[1]["diskSizeGB"], 64)
+        self.assertLess(
+            osd_disks[1]["diskSizeGB"],
+            osd_disks[0]["diskSizeGB"],
+            "the OSD disk must stay smaller than the state disk or the guest will LUKS-format it",
+        )
 
     def test_the_image_is_a_pinned_release_build(self):
         image_id = self.main_template["parameters"]["imageId"]["defaultValue"]

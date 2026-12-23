@@ -62,6 +62,11 @@ param availabilityZones array = [
 @description('State disk size in GB. 300 GB of Premium SSD is a P20, which is the tier swarm-images-load was measured on: 149 s (TDX) and 184 s (SEV-SNP) against its 840 s cap. A 100 GB disk is a P10 — a quarter of the IOPS — and nobody has measured the import there, so the floor is 300 and not lower.')
 param stateDiskSizeGb int = 300
 
+@minValue(0)
+@maxValue(4096)
+@description('Optional unused raw data disk in GB, attached after the state disk for Rook OSD. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk.')
+param dataDiskSizeGb int = 0
+
 // The pin is a hard dependency, not a default to bump casually: the script that
 // reads the descriptor rendered in nodes.bicep is baked INTO this image
 // (src/rootfs/.../provider-config.sh), so an image built before that script
@@ -397,6 +402,7 @@ module nodes 'nodes.bicep' = {
     vmSize: vmSize
     imageId: imageId
     stateDiskSizeGb: stateDiskSizeGb
+    dataDiskSizeGb: dataDiskSizeGb
     servicesVersion: servicesVersion
     networkId: checkedNetworkId
     globalId: effectiveGlobalId

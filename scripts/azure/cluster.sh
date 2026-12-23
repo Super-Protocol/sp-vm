@@ -25,7 +25,7 @@ up — start a cluster from a specification (see cluster.example.yaml):
 
 add — add nodes to a running cluster, one after another:
   --cluster <name>
-  --node 'size=...,location=...,zone=...,state_disk_size=...'
+  --node 'size=...,location=...,zone=...,state_disk_size=...,data_disk_size=...'
                             Fields not given come from the cluster defaults;
                             --node '' is a node made of defaults. Repeatable;
                             without --node one node of defaults is added.
@@ -485,7 +485,7 @@ launch_node() {
   else
     zone_label="no availability zone"
   fi
-  log "${name}: creating ($(jq -r '.size + ", " + .location' <<<"$node") ${zone_label}, state disk $(jq -r .state_disk_size <<<"$node") GB)"
+  log "${name}: creating ($(jq -r '.size + ", " + .location' <<<"$node") ${zone_label}, state disk $(jq -r .state_disk_size <<<"$node") GB, data disk $(jq -r '.data_disk_size // 0' <<<"$node") GB)"
   ip_file="${STATE_DIR}/nodes/${name}.ip"
   # stdout of the launcher is only the IP (--print-ip-only); its progress on
   # stderr is shown indented. An empty --zone overrides the launcher default
@@ -495,6 +495,7 @@ launch_node() {
     --location "$(jq -r .location <<<"$node")" \
     --zone "$zone" \
     --state-disk-size "$(jq -r .state_disk_size <<<"$node")" \
+    --data-disk-size "$(jq -r '.data_disk_size // 0' <<<"$node")" \
     --provider-config "${STATE_DIR}/nodes/${name}" \
     --tag "sp-cluster=${CLUSTER}" --tag "sp-node=${name}" --tag "sp-index=${index}" \
     --tag "sp-role=${role}" --tag "sp-release=${RELEASE}" \

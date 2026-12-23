@@ -232,6 +232,8 @@ def _evaluate_node(node, context):
         return list(range(values[0], values[0] + values[1]))
     if lowered == "equals":
         return values[0] == values[1]
+    if lowered == "greater":
+        return values[0] > values[1]
     if lowered == "not":
         return not values[0]
     if lowered == "empty":

@@ -32,6 +32,7 @@ param useZones bool
 param vmSize string
 param imageId string
 param stateDiskSizeGb int
+param dataDiskSizeGb int
 param servicesVersion string
 
 param networkId string
@@ -133,23 +134,40 @@ resource vm 'Microsoft.Compute/virtualMachines@2026-04-01' = [for i in range(0, 
           }
         }
       }
-      dataDisks: [
-        {
-          // The state disk. The initramfs reformats it with a fresh LUKS key on
-          // every boot, so nothing on it survives a reboot and its only job is
-          // to be fast enough: swarm-images-load re-imports the baked container
-          // images into it each time, bounded at 840 s.
-          lun: 0
-          name: '${nodeNames[i]}-state'
-          createOption: 'Empty'
-          diskSizeGB: stateDiskSizeGb
-          caching: 'None'
-          deleteOption: 'Delete'
-          managedDisk: {
-            storageAccountType: 'Premium_LRS'
+      dataDisks: concat(
+        [
+          {
+            // The state disk. The initramfs reformats it with a fresh LUKS key on
+            // every boot, so nothing on it survives a reboot and its only job is
+            // to be fast enough: swarm-images-load re-imports the baked container
+            // images into it each time, bounded at 840 s.
+            lun: 0
+            name: '${nodeNames[i]}-state'
+            createOption: 'Empty'
+            diskSizeGB: stateDiskSizeGb
+            caching: 'None'
+            deleteOption: 'Delete'
+            managedDisk: {
+              storageAccountType: 'Premium_LRS'
+            }
           }
-        }
-      ]
+        ],
+        dataDiskSizeGb > 0 ? [
+          {
+            // Unused raw disk for Rook OSD. Kept smaller than the state disk so
+            // the guest's largest-disk heuristic does not pick it as LUKS state.
+            lun: 1
+            name: '${nodeNames[i]}-osd'
+            createOption: 'Empty'
+            diskSizeGB: dataDiskSizeGb
+            caching: 'None'
+            deleteOption: 'Delete'
+            managedDisk: {
+              storageAccountType: 'Premium_LRS'
+            }
+          }
+        ] : []
+      )
     }
     networkProfile: {
       networkInterfaces: [

@@ -46,10 +46,3 @@ swarm_db:
 powerdns_api_url: ""   # e.g. "http://ns1.example.com:8081"
 powerdns_api_key: ""   # PowerDNS API key
 base_domain: ""        # e.g. "example.com"
-
-# Optional Rook-Ceph module on the existing rke2 cluster policy. Default off:
-# omitted or enabled: false leaves the cloud on local-path only. When true,
-# 51.setup-rook-ceph.sh registers ClusterService rke2:rook-ceph.
-# rke2:
-#   rook_ceph:
-#     enabled: false

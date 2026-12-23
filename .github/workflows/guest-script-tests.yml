@@ -25,6 +25,7 @@ on:
       - 'src/swarm-scripts/**'
       - 'scripts/azure/cluster.sh'
       - 'scripts/azure/cluster_config.py'
+      - 'scripts/azure/run_custom_conf_vm.sh'
       - 'scripts/azure/template/**'
       - '.github/workflows/guest-script-tests.yml'
   push:
@@ -35,6 +36,7 @@ on:
       - 'src/swarm-scripts/**'
       - 'scripts/azure/cluster.sh'
       - 'scripts/azure/cluster_config.py'
+      - 'scripts/azure/run_custom_conf_vm.sh'
       - 'scripts/azure/template/**'
 
 permissions:
@@ -87,6 +89,9 @@ jobs:
       - name: The cluster launcher parses
         run: bash -n scripts/azure/cluster.sh
 
+      - name: The VM launcher parses
+        run: bash -n scripts/azure/run_custom_conf_vm.sh
+
   swarm-scripts:
     name: unittest (swarm bootstrap scripts)
     runs-on: ubuntu-latest
@@ -100,8 +105,7 @@ jobs:
 
       - name: Install what swarm-cli.py imports at module scope
         # The guest image ships these; a runner does not. pysqlite backs the
-        # throwaway database the CLI tests run against. PyYAML is what the
-        # optional rook-ceph seeder uses to read /sp/swarm/config.yaml.
+        # throwaway database the CLI tests run against.
         run: pip install --disable-pip-version-check sqlalchemy pymysql pyyaml
 
       - name: swarm-cli keeps the secrets a swarm already holds
@@ -110,5 +114,5 @@ jobs:
       - name: The bootstrap script mints each secret once
         run: bash src/swarm-scripts/test/test_initialize_secrets_rke2_token.sh
 
-      - name: The rook-ceph seeder stays off unless the provider-config flag is on
+      - name: The rook-ceph seeder always registers ClusterService rke2:rook-ceph
         run: bash src/swarm-scripts/test/test_setup_rook_ceph.sh
