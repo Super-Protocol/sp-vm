@@ -55,8 +55,8 @@ RUN /buildroot/files/scripts/create_base_system.sh
 
 ### Start low-level release assets ###
 FROM rootfs_base_debootstrapped AS low_level_release_download
-ARG LOW_LEVEL_RELEASE=sp-vm-low-level-v8
-ARG LOW_LEVEL_SHA256SUMS=1a1aa7ce5f633eddde8c49b08372a28448f36328f8d8d900085df9ef4ef6d229
+ARG LOW_LEVEL_RELEASE=sp-vm-low-level-v11
+ARG LOW_LEVEL_SHA256SUMS=20a7234ea37c9e27cd53619bde7dbd49cfce3557cdca46257e89aa442e2a491a
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -eu; \
     [[ "$LOW_LEVEL_RELEASE" =~ ^sp-vm-low-level-v[0-9]+$ ]] \
