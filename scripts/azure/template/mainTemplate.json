@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.50.24.23643",
-      "templateHash": "12790593651787352407"
+      "templateHash": "11704423038384504736"
     }
   },
   "parameters": {
@@ -72,11 +72,11 @@
     },
     "dataDiskSizeGb": {
       "type": "int",
-      "defaultValue": 0,
+      "defaultValue": 64,
       "minValue": 0,
       "maxValue": 4096,
       "metadata": {
-        "description": "Optional unused raw data disk in GB, attached after the state disk for Rook OSD. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk."
+        "description": "Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk."
       }
     },
     "imageId": {

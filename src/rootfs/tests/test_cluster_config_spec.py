@@ -43,15 +43,29 @@ class ClusterConfigSpecTest(unittest.TestCase):
             text=True,
         )
 
-    def test_omitted_data_disk_defaults_to_zero(self):
+    def test_omitted_data_disk_defaults_to_osd_size(self):
         path = self.write_spec(
             {"size": "Standard_DC8es_v6", "location": "westus", "state_disk_size": 300}
         )
         result = self.run_spec(path)
         self.assertEqual(result.returncode, 0, result.stderr)
         spec = json.loads(result.stdout)
-        self.assertEqual(spec["nodes"][0]["data_disk_size"], 0)
+        self.assertEqual(spec["nodes"][0]["data_disk_size"], 64)
         self.assertEqual(spec["nodes"][0]["state_disk_size"], 300)
+
+    def test_explicit_zero_data_disk_is_kept(self):
+        path = self.write_spec(
+            {
+                "size": "Standard_DC8es_v6",
+                "location": "westus",
+                "state_disk_size": 300,
+                "data_disk_size": 0,
+            }
+        )
+        result = self.run_spec(path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        spec = json.loads(result.stdout)
+        self.assertEqual(spec["nodes"][0]["data_disk_size"], 0)
 
     def test_smaller_data_disk_is_accepted(self):
         path = self.write_spec(

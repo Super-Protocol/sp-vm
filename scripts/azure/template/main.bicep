@@ -64,8 +64,8 @@ param stateDiskSizeGb int = 300
 
 @minValue(0)
 @maxValue(4096)
-@description('Optional unused raw data disk in GB, attached after the state disk for Rook OSD. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk.')
-param dataDiskSizeGb int = 0
+@description('Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk.')
+param dataDiskSizeGb int = 64
 
 // The pin is a hard dependency, not a default to bump casually: the script that
 // reads the descriptor rendered in nodes.bicep is baked INTO this image

@@ -442,6 +442,7 @@ class AzureTemplateTestCase(unittest.TestCase):
     def test_the_state_disk_is_the_tier_the_image_import_was_measured_on(self):
         state_disk_parameter = self.main_template["parameters"]["stateDiskSizeGb"]
         self.assertEqual(state_disk_parameter["defaultValue"], 300)
+        self.assertEqual(self.main_template["parameters"]["dataDiskSizeGb"]["defaultValue"], 64)
         self.assertEqual(
             state_disk_parameter["minValue"],
             300,
@@ -458,7 +459,7 @@ class AzureTemplateTestCase(unittest.TestCase):
             parameters,
             copy_index=0,
         )
-        self.assertEqual(len(data_disks), 1, "the default one-click node still has only the state disk")
+        self.assertEqual(len(data_disks), 1, "dataDiskSizeGb 0 still creates only the state disk")
         data_disk = data_disks[0]
         self.assertEqual(data_disk["lun"], 0)
         self.assertEqual(data_disk["managedDisk"]["storageAccountType"], "Premium_LRS")

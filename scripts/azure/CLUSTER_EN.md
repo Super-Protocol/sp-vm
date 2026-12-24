@@ -206,7 +206,7 @@ defaults:                           # for nodes that do not set a field
   location: westus3
   zone: "3"
   state_disk_size: 300              # GB; 0 = the VM's built-in disk (NCC H100)
-  # data_disk_size: 64              # GB; unused raw OSD disk, must be < state_disk_size
+  data_disk_size: 64              # GB; unused raw OSD disk, must be < state_disk_size
 
 nodes:                              # at least 3; the first one is the bootstrap
   - {}

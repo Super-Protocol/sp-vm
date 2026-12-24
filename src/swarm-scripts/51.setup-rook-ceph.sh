@@ -21,8 +21,10 @@ MANIFEST_PATH=${MANIFEST_PATH:-${LOCATION_PATH}/manifest.yaml}
 SERVICE_PK="${CLUSTER_POLICY}:${SERVICE_NAME}"
 
 if [ ! -f "$MANIFEST_PATH" ]; then
-  echo "Manifest not found at: $MANIFEST_PATH" >&2
-  exit 1
+  echo "ERROR: rook-ceph plugin bundle is missing at $MANIFEST_PATH." >&2
+  echo "ERROR: always-on rook-ceph needs a swarm-services release that includes /etc/swarm-services/rook-ceph." >&2
+  echo "ERROR: skipping ClusterService registration so later swarm-service launchers can still run." >&2
+  exit 0
 fi
 
 echo "Ensuring ClusterPolicy '$CLUSTER_POLICY' already exists..."

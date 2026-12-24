@@ -35,6 +35,7 @@ NODE_FIELDS = ("size", "location", "zone", "state_disk_size", "data_disk_size")
 GOSSIP_PORT = 7946
 PKI_PORT = 9443
 MIN_NODES = 3
+DEFAULT_OSD_DISK_GB = 64
 
 
 def fail(message):
@@ -73,7 +74,12 @@ def normalize_node(raw, defaults, where):
     if node["state_disk_size"] < 0:
         fail(f"{where}: state_disk_size must not be negative")
     if node.get("data_disk_size") in (None, ""):
-        node["data_disk_size"] = 0
+        # Always-on rook-ceph needs an unused raw OSD disk. Keep it smaller
+        # than the managed state disk so the guest does not LUKS-format it.
+        if node["state_disk_size"] > DEFAULT_OSD_DISK_GB:
+            node["data_disk_size"] = DEFAULT_OSD_DISK_GB
+        else:
+            node["data_disk_size"] = 0
     try:
         node["data_disk_size"] = int(node["data_disk_size"])
     except (TypeError, ValueError):

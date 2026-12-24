@@ -418,8 +418,9 @@ A node sets any of `size`, `location`, `zone`, `state_disk_size`, `data_disk_siz
 the TEE: `Standard_DC*es_v6` is Intel TDX, `Standard_DC*as_v5` is AMD SEV-SNP,
 and one cluster can mix them. `state_disk_size: 0` uses the VM's built-in disk
 (see [Using the VM's built-in disk](#running-a-vm)). `data_disk_size` attaches
-an extra unused raw disk; it must be smaller than `state_disk_size` so the
-guest does not pick it as the LUKS state disk.
+an extra unused raw disk for Rook OSD (default 64 when the state disk is larger);
+it must be smaller than `state_disk_size` so the guest does not pick it as the
+LUKS state disk. Set `data_disk_size: 0` to omit the OSD disk.
 
 The template is a normal `provider_config`: `swarm/config.yaml` with
 `pki_authority.networkID`, the domains and the service tags, plus

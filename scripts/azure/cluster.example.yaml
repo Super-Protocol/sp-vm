@@ -24,7 +24,7 @@ defaults:
   location: westus3
   zone: "3"
   state_disk_size: 300           # GB; 0 = the VM's built-in disk (e.g. NCC H100)
-  # data_disk_size: 64           # GB; unused raw disk for Rook OSD. Must be < state_disk_size
+  data_disk_size: 64             # GB; unused raw disk for Rook OSD. Must be < state_disk_size
 
 # At least 3 nodes; the first one is the bootstrap. Names are generated.
 nodes:
