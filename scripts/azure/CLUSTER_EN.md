@@ -206,6 +206,7 @@ defaults:                           # for nodes that do not set a field
   location: westus3
   zone: "3"
   state_disk_size: 300              # GB; 0 = the VM's built-in disk (NCC H100)
+  data_disk_size: 64              # GB; unused raw OSD disk, must be < state_disk_size
 
 nodes:                              # at least 3; the first one is the bootstrap
   - {}
@@ -213,8 +214,12 @@ nodes:                              # at least 3; the first one is the bootstrap
   - { size: Standard_DC8as_v5, location: eastus, zone: "1" }   # SEV-SNP
 ```
 
-- A node can set only `size`, `location`, `zone`, `state_disk_size`. **Its name
-  cannot be set** (see [node names](#node-names)).
+- A node can set only `size`, `location`, `zone`, `state_disk_size`,
+  `data_disk_size`. **Its name cannot be set** (see [node names](#node-names)).
+  `data_disk_size` attaches an extra unused raw disk for Rook OSD. It must be
+  greater than 0 and smaller than `state_disk_size`, because the guest treats
+  the largest extra disk as the LUKS state disk. Always-on rook-ceph cannot
+  raise Ceph or offer X3 without that disk.
 - The size picks the platform: `Standard_DC*es_v6` is Intel TDX,
   `Standard_DC*as_v5` is AMD SEV-SNP. One cluster can mix them.
 - Regions and zones can be mixed too: nodes talk over public IPs.
@@ -285,7 +290,7 @@ stops.
 | Option | Meaning |
 |---|---|
 | `--cluster <name>` | required |
-| `--node 'k=v,...'` | node fields: `size`, `location`, `zone`, `state_disk_size`; missing ones come from `defaults`. `''` is a node made entirely of `defaults`. Repeatable; without `--node` one node of `defaults` is added |
+| `--node 'k=v,...'` | node fields: `size`, `location`, `zone`, `state_disk_size`, `data_disk_size`; missing ones come from `defaults`. `''` is a node made entirely of `defaults`. Repeatable; without `--node` one node of `defaults` is added |
 | `--release <tag>` | another build for the new nodes, for example to replace nodes one by one; the script warns about mixed versions |
 | `--provider-config <dir>` | another template |
 | `--spec <file>` | where to take `defaults`, the template and the release from when there is no local state (another machine) |

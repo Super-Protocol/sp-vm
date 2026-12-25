@@ -4,8 +4,8 @@
   "metadata": {
     "_generator": {
       "name": "bicep",
-      "version": "0.49.2.45890",
-      "templateHash": "6338824945323853431"
+      "version": "0.50.24.23643",
+      "templateHash": "7672664165912566619"
     }
   },
   "parameters": {
@@ -70,6 +70,15 @@
         "description": "State disk size in GB. 300 GB of Premium SSD is a P20, which is the tier swarm-images-load was measured on: 149 s (TDX) and 184 s (SEV-SNP) against its 840 s cap. A 100 GB disk is a P10 — a quarter of the IOPS — and nobody has measured the import there, so the floor is 300 and not lower."
       }
     },
+    "dataDiskSizeGb": {
+      "type": "int",
+      "defaultValue": 64,
+      "minValue": 1,
+      "maxValue": 4096,
+      "metadata": {
+        "description": "Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. Must be strictly smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk. Always-on rook-ceph cannot start without this disk."
+      }
+    },
     "imageId": {
       "type": "string",
       "defaultValue": "/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/523.0.0",
@@ -79,9 +88,9 @@
     },
     "servicesVersion": {
       "type": "string",
-      "defaultValue": "v0.0.86",
+      "defaultValue": "v0.0.0-storage-tariffs-xn-r5",
       "metadata": {
-        "description": "Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — \"develop\" is republished in place."
+        "description": "Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — \"develop\" is republished in place. Always-on rook-ceph needs a bundle whose index.json lists rook-ceph."
       }
     },
     "baseDomain": {
@@ -167,6 +176,9 @@
     "identityOk": "[or(variables('identitySupplied'), and(variables('identityAbsent'), equals(parameters('clusterIdentity'), 'new')))]",
     "identityFailure": "[format('Super Swarm parameter check failed for cluster \"{0}\": clusterIdentity is \"{1}\" but networkId / bootstrapBefore / globalId were not all supplied. Pass all three back from the first deployment outputs (clusterIdentity=existing), or pass none of them with clusterIdentity=new to create a NEW cluster. Minting them over a live cluster strands its nodes and re-opens its creation window - see scripts/azure/template/README.md.', parameters('clusterName'), parameters('clusterIdentity'))]",
     "checkedNetworkId": "[if(variables('identityOk'), variables('effectiveNetworkId'), string(int(variables('identityFailure'))))]",
+    "osdDiskOk": "[and(greater(parameters('dataDiskSizeGb'), 0), less(parameters('dataDiskSizeGb'), parameters('stateDiskSizeGb')))]",
+    "osdDiskFailure": "[format('Super Swarm parameter check failed for cluster \"{0}\": dataDiskSizeGb ({1}) must be greater than 0 and smaller than stateDiskSizeGb ({2}). The guest picks the largest extra disk as the LUKS state disk, and always-on rook-ceph needs a separate unused OSD disk.', parameters('clusterName'), parameters('dataDiskSizeGb'), parameters('stateDiskSizeGb'))]",
+    "checkedDataDiskSizeGb": "[if(variables('osdDiskOk'), parameters('dataDiskSizeGb'), int(variables('osdDiskFailure')))]",
     "clusterZone": "[format('{0}.{1}', variables('effectiveGlobalId'), parameters('baseDomain'))]",
     "effectiveSwarmDomain": "[if(empty(parameters('swarmDomain')), format('app.{0}', variables('clusterZone')), parameters('swarmDomain'))]",
     "effectivePkiDomain": "[if(empty(parameters('pkiDomain')), format('ca.{0}', variables('clusterZone')), parameters('pkiDomain'))]",
@@ -416,6 +428,9 @@
           "stateDiskSizeGb": {
             "value": "[parameters('stateDiskSizeGb')]"
           },
+          "dataDiskSizeGb": {
+            "value": "[variables('checkedDataDiskSizeGb')]"
+          },
           "servicesVersion": {
             "value": "[parameters('servicesVersion')]"
           },
@@ -444,8 +459,8 @@
           "metadata": {
             "_generator": {
               "name": "bicep",
-              "version": "0.49.2.45890",
-              "templateHash": "11125813046997572785"
+              "version": "0.50.24.23643",
+              "templateHash": "3589202763336053284"
             }
           },
           "parameters": {
@@ -492,6 +507,9 @@
               "type": "string"
             },
             "stateDiskSizeGb": {
+              "type": "int"
+            },
+            "dataDiskSizeGb": {
               "type": "int"
             },
             "servicesVersion": {
@@ -562,19 +580,7 @@
                       }
                     }
                   },
-                  "dataDisks": [
-                    {
-                      "lun": 0,
-                      "name": "[format('{0}-state', parameters('nodeNames')[range(0, length(parameters('nodeNames')))[copyIndex()]])]",
-                      "createOption": "Empty",
-                      "diskSizeGB": "[parameters('stateDiskSizeGb')]",
-                      "caching": "None",
-                      "deleteOption": "Delete",
-                      "managedDisk": {
-                        "storageAccountType": "Premium_LRS"
-                      }
-                    }
-                  ]
+                  "dataDisks": "[concat(createArray(createObject('lun', 0, 'name', format('{0}-state', parameters('nodeNames')[range(0, length(parameters('nodeNames')))[copyIndex()]]), 'createOption', 'Empty', 'diskSizeGB', parameters('stateDiskSizeGb'), 'caching', 'None', 'deleteOption', 'Delete', 'managedDisk', createObject('storageAccountType', 'Premium_LRS'))), if(greater(parameters('dataDiskSizeGb'), 0), createArray(createObject('lun', 1, 'name', format('{0}-osd', parameters('nodeNames')[range(0, length(parameters('nodeNames')))[copyIndex()]]), 'createOption', 'Empty', 'diskSizeGB', parameters('dataDiskSizeGb'), 'caching', 'None', 'deleteOption', 'Delete', 'managedDisk', createObject('storageAccountType', 'Premium_LRS'))), createArray()))]"
                 },
                 "networkProfile": {
                   "networkInterfaces": [

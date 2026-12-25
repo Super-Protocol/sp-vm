@@ -890,10 +890,13 @@ config must set it — and must pin it, for the same reason the images are pinne
 `develop` is republished in place, so a config that names it would make the
 version a node runs depend on the day it booted.
 
-**The pinned version is `v0.0.86`** (`swarm-cloud` tag `services-v0.0.86`, cut
-from `b3d24f83`). It is the first immutable services release that carries the
-plugin fix in *Baking is necessary but not sufficient* below; anything earlier
-fails on a credential-free node no matter what the image contains.
+**The pinned version is `v0.0.0-storage-tariffs-xn-r5`**. Always-on rook-ceph
+requires a published services bundle whose `index.json` lists `rook-ceph`.
+`v0.0.86` (`swarm-cloud` tag `services-v0.0.86`) was the first immutable
+release whose plugins can run an image the node did not pull, but that bundle
+has `rke2` and no `rook-ceph`, so a guest pinned to it fails
+`51.setup-rook-ceph.sh` rather than continuing without Ceph. Do not substitute
+`develop`: it is republished in place and currently has no `rook-ceph` either.
 
 So the whole credential-free provider config is:
 
@@ -901,7 +904,7 @@ So the whole credential-free provider config is:
 # /sp/swarm/config.yaml on a one-click node. No github.token, no tags.* other
 # than services, no powerdns_*, and no openresty.yaml beside it.
 tags:
-  services: "v0.0.86"
+  services: "v0.0.0-storage-tariffs-xn-r5"
 
 pki_authority:
   networkID: "<the cluster's network id>"

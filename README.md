@@ -411,13 +411,17 @@ scripts/azure/cluster_docker.sh delete --cluster azure-test
 | `release` | sp-vm release tag; `--release` overrides it |
 | `provider_config` | template directory, relative to the specification; `--provider-config` overrides it |
 | `swarm_domain`, `pki_domain` | optional, override the template's domains |
-| `defaults` | `size`, `location`, `zone`, `state_disk_size` for nodes that do not set them |
+| `defaults` | `size`, `location`, `zone`, `state_disk_size`, `data_disk_size` for nodes that do not set them |
 | `nodes` | at least 3; the first one is the bootstrap |
 
-A node sets any of `size`, `location`, `zone`, `state_disk_size`. The size picks
+A node sets any of `size`, `location`, `zone`, `state_disk_size`, `data_disk_size`. The size picks
 the TEE: `Standard_DC*es_v6` is Intel TDX, `Standard_DC*as_v5` is AMD SEV-SNP,
 and one cluster can mix them. `state_disk_size: 0` uses the VM's built-in disk
-(see [Using the VM's built-in disk](#running-a-vm)).
+(see [Using the VM's built-in disk](#running-a-vm)). `data_disk_size` attaches
+an extra unused raw disk for Rook OSD (default 64 when the state disk is larger);
+it must be smaller than `state_disk_size` so the guest does not pick it as the
+LUKS state disk. `data_disk_size: 0` is not a supported always-on mode: without
+an unused OSD disk the guest cannot raise Ceph or offer X3.
 
 The template is a normal `provider_config`: `swarm/config.yaml` with
 `pki_authority.networkID`, the domains and the service tags, plus

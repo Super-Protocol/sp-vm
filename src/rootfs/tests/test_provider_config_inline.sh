@@ -98,7 +98,7 @@ inline_descriptor() {
 config_yaml="$test_root/config.yaml"
 cat > "$config_yaml" <<'YAML'
 tags:
-  services: "v0.0.86"
+  services: "v0.0.0-storage-tariffs-xn-r5"
 
 pki_authority:
   networkID: "30efc648-a949-5d24-afd3-4ddef460611b"

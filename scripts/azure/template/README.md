@@ -110,6 +110,7 @@ One resource group holds everything:
   availability zones you pick;
 - N confidential VMs (TDX `Standard_DC*es_v6` or SEV-SNP `Standard_DC*as_v5`)
   from one pinned sp-vm release, each with a 300 GB Premium SSD state disk.
+  `dataDiskSizeGb` attaches a smaller unused raw disk for Rook OSD (default 64).
 
 ### Why the nodes use their public addresses inside the Swarm
 
