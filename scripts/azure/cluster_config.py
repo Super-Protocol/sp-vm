@@ -78,6 +78,8 @@ def normalize_node(raw, defaults, where):
         # than the managed state disk so the guest does not LUKS-format it.
         if node["state_disk_size"] > DEFAULT_OSD_DISK_GB:
             node["data_disk_size"] = DEFAULT_OSD_DISK_GB
+        elif node["state_disk_size"] > 1:
+            node["data_disk_size"] = node["state_disk_size"] - 1
         else:
             node["data_disk_size"] = 0
     try:
@@ -86,16 +88,22 @@ def normalize_node(raw, defaults, where):
         fail(f"{where}: data_disk_size must be a number of GB, got {node['data_disk_size']!r}")
     if node["data_disk_size"] < 0:
         fail(f"{where}: data_disk_size must not be negative")
+    # Always-on rook-ceph needs an unused raw OSD disk on every rke2 node.
+    # data_disk_size 0 cannot raise Ceph and is not a supported cluster mode.
+    if node["data_disk_size"] <= 0:
+        fail(
+            f"{where}: data_disk_size must be greater than 0; always-on rook-ceph needs an unused raw OSD disk "
+            f"and cannot raise Ceph or offer X3 without one"
+        )
     # The guest picks the largest extra disk as the LUKS state disk. An OSD
     # disk that is as large or larger would be swallowed and reformatted.
-    if node["data_disk_size"] > 0:
-        if node["state_disk_size"] <= 0:
-            fail(f"{where}: data_disk_size needs a managed state_disk_size larger than the data disk")
-        if node["data_disk_size"] >= node["state_disk_size"]:
-            fail(
-                f"{where}: data_disk_size ({node['data_disk_size']}) must be smaller than "
-                f"state_disk_size ({node['state_disk_size']}) so the guest does not use it as the state disk"
-            )
+    if node["state_disk_size"] <= 0:
+        fail(f"{where}: data_disk_size needs a managed state_disk_size larger than the data disk")
+    if node["data_disk_size"] >= node["state_disk_size"]:
+        fail(
+            f"{where}: data_disk_size ({node['data_disk_size']}) must be smaller than "
+            f"state_disk_size ({node['state_disk_size']}) so the guest does not use it as the state disk"
+        )
     return {field: node[field] for field in NODE_FIELDS}
 
 

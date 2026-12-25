@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.50.24.23643",
-      "templateHash": "11704423038384504736"
+      "templateHash": "7672664165912566619"
     }
   },
   "parameters": {
@@ -73,10 +73,10 @@
     "dataDiskSizeGb": {
       "type": "int",
       "defaultValue": 64,
-      "minValue": 0,
+      "minValue": 1,
       "maxValue": 4096,
       "metadata": {
-        "description": "Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk."
+        "description": "Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. Must be strictly smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk. Always-on rook-ceph cannot start without this disk."
       }
     },
     "imageId": {
@@ -88,9 +88,9 @@
     },
     "servicesVersion": {
       "type": "string",
-      "defaultValue": "v0.0.86",
+      "defaultValue": "v0.0.0-storage-tariffs-xn-r5",
       "metadata": {
-        "description": "Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — \"develop\" is republished in place."
+        "description": "Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — \"develop\" is republished in place. Always-on rook-ceph needs a bundle whose index.json lists rook-ceph."
       }
     },
     "baseDomain": {
@@ -176,6 +176,9 @@
     "identityOk": "[or(variables('identitySupplied'), and(variables('identityAbsent'), equals(parameters('clusterIdentity'), 'new')))]",
     "identityFailure": "[format('Super Swarm parameter check failed for cluster \"{0}\": clusterIdentity is \"{1}\" but networkId / bootstrapBefore / globalId were not all supplied. Pass all three back from the first deployment outputs (clusterIdentity=existing), or pass none of them with clusterIdentity=new to create a NEW cluster. Minting them over a live cluster strands its nodes and re-opens its creation window - see scripts/azure/template/README.md.', parameters('clusterName'), parameters('clusterIdentity'))]",
     "checkedNetworkId": "[if(variables('identityOk'), variables('effectiveNetworkId'), string(int(variables('identityFailure'))))]",
+    "osdDiskOk": "[and(greater(parameters('dataDiskSizeGb'), 0), less(parameters('dataDiskSizeGb'), parameters('stateDiskSizeGb')))]",
+    "osdDiskFailure": "[format('Super Swarm parameter check failed for cluster \"{0}\": dataDiskSizeGb ({1}) must be greater than 0 and smaller than stateDiskSizeGb ({2}). The guest picks the largest extra disk as the LUKS state disk, and always-on rook-ceph needs a separate unused OSD disk.', parameters('clusterName'), parameters('dataDiskSizeGb'), parameters('stateDiskSizeGb'))]",
+    "checkedDataDiskSizeGb": "[if(variables('osdDiskOk'), parameters('dataDiskSizeGb'), int(variables('osdDiskFailure')))]",
     "clusterZone": "[format('{0}.{1}', variables('effectiveGlobalId'), parameters('baseDomain'))]",
     "effectiveSwarmDomain": "[if(empty(parameters('swarmDomain')), format('app.{0}', variables('clusterZone')), parameters('swarmDomain'))]",
     "effectivePkiDomain": "[if(empty(parameters('pkiDomain')), format('ca.{0}', variables('clusterZone')), parameters('pkiDomain'))]",
@@ -426,7 +429,7 @@
             "value": "[parameters('stateDiskSizeGb')]"
           },
           "dataDiskSizeGb": {
-            "value": "[parameters('dataDiskSizeGb')]"
+            "value": "[variables('checkedDataDiskSizeGb')]"
           },
           "servicesVersion": {
             "value": "[parameters('servicesVersion')]"

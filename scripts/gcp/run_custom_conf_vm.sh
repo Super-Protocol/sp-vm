@@ -37,6 +37,9 @@ Parameters:
     --data-disk <name> Data/state disk name (default: <vm>-data-disk; used only with --data-disk-size)
     --data-disk-size <size> Create and attach data/state disk of this size (optional)
     --data-disk-type <type> Disk type (default: pd-standard, or \$DISK_TYPE; used only with --data-disk-size)
+    --osd-disk <name> Unused raw OSD disk name (default: <vm>-osd-disk; attached when a state disk is created)
+    --osd-disk-size <size> OSD disk size; must be smaller than --data-disk-size (default: 32GB when state is larger)
+    --osd-disk-type <type> OSD disk type (default: same as --data-disk-type)
     --provider-config <path> Path to the provider_config folder (default: ./provider_config, or \$PROVIDER_CONFIG_DIR)
     --provider-bucket <name> GCS bucket name for provider_config (default: s3-provider-config, or \$PROVIDER_CONFIG_BUCKET)
     --skip-provider-config Skip downloading provider_config
@@ -68,6 +71,9 @@ RUN_TYPE=""
 DATA_DISK=""
 DATA_DISK_SIZE=""
 DATA_DISK_TYPE=""
+OSD_DISK=""
+OSD_DISK_SIZE=""
+OSD_DISK_TYPE=""
 FLEX_REQUEST_VALID_FOR_DURATION=""
 FLEX_MAX_RUN_DURATION=""
 FLEX_INSTANCE_TERMINATION_ACTION=""
@@ -94,6 +100,9 @@ while [[ $# -gt 0 ]]; do
     --data-disk) DATA_DISK="${2:-}"; shift 2;;
     --data-disk-size) DATA_DISK_SIZE="${2:-}"; shift 2;;
     --data-disk-type) DATA_DISK_TYPE="${2:-}"; shift 2;;
+    --osd-disk) OSD_DISK="${2:-}"; shift 2;;
+    --osd-disk-size) OSD_DISK_SIZE="${2:-}"; shift 2;;
+    --osd-disk-type) OSD_DISK_TYPE="${2:-}"; shift 2;;
     --provider-config) PROVIDER_CONFIG_DIR="${2:-}"; shift 2;;
     --provider-bucket) PROVIDER_CONFIG_BUCKET="${2:-}"; shift 2;;
     --skip-provider-config) SKIP_PROVIDER_CONFIG=1; shift 1;;
@@ -119,6 +128,7 @@ INSTANCE_TERMINATION_ACTION="${FLEX_INSTANCE_TERMINATION_ACTION:-${INSTANCE_TERM
 CONF_TYPE="${CONF_TYPE:-${CONFIDENTIAL_TYPE:-NONE}}"
 GUEST_OS_FEATURES="${GUEST_OS_FEATURES:-UEFI_COMPATIBLE,TDX_CAPABLE,SEV_CAPABLE,SEV_SNP_CAPABLE,GVNIC}"
 STATE_DISK_DEVICE_NAME="${STATE_DISK_DEVICE_NAME:-sp-state}"
+OSD_DISK_DEVICE_NAME="${OSD_DISK_DEVICE_NAME:-osd-disk}"
 if [[ -n "$ACCELERATOR_TYPE" ]]; then
   ACCELERATOR_COUNT="${ACCELERATOR_COUNT:-1}"
 elif [[ -n "$ACCELERATOR_COUNT" ]]; then
@@ -139,6 +149,38 @@ fi
 if [[ -n "$DATA_DISK_SIZE" ]]; then
   DATA_DISK="${DATA_DISK:-$VM-data-disk}"
   DATA_DISK_TYPE="${DATA_DISK_TYPE:-${DISK_TYPE:-pd-standard}}"
+fi
+
+gcp_disk_gb() {
+  local raw="$1"
+  raw="${raw%GB}"
+  raw="${raw%gb}"
+  raw="${raw%G}"
+  raw="${raw%g}"
+  [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$raw"
+}
+
+# Always-on rook-ceph needs a second unused disk. google-data-disk is the LUKS
+# state disk and must never be selected as the OSD.
+if [[ -n "$DATA_DISK_SIZE" ]]; then
+  OSD_DISK="${OSD_DISK:-$VM-osd-disk}"
+  OSD_DISK_TYPE="${OSD_DISK_TYPE:-$DATA_DISK_TYPE}"
+  if [[ -z "$OSD_DISK_SIZE" ]]; then
+    state_gb="$(gcp_disk_gb "$DATA_DISK_SIZE" || true)"
+    if [[ -n "$state_gb" && "$state_gb" -gt 32 ]]; then
+      OSD_DISK_SIZE="32GB"
+    elif [[ -n "$state_gb" && "$state_gb" -gt 1 ]]; then
+      OSD_DISK_SIZE="$((state_gb - 1))GB"
+    else
+      die "--data-disk-size ${DATA_DISK_SIZE} is too small to attach a smaller OSD disk"
+    fi
+  fi
+  state_gb="$(gcp_disk_gb "$DATA_DISK_SIZE")" || die "--data-disk-size must be a size in GB, got: ${DATA_DISK_SIZE}"
+  osd_gb="$(gcp_disk_gb "$OSD_DISK_SIZE")" || die "--osd-disk-size must be a size in GB, got: ${OSD_DISK_SIZE}"
+  (( osd_gb > 0 && osd_gb < state_gb )) || die "--osd-disk-size (${OSD_DISK_SIZE}) must be smaller than --data-disk-size (${DATA_DISK_SIZE}) so the guest does not use it as the LUKS state disk"
+elif [[ -n "$OSD_DISK_SIZE" ]]; then
+  die "--osd-disk-size needs --data-disk-size: the guest picks the largest extra disk as LUKS state"
 fi
 
 # Bucket for VM image tarball
@@ -251,8 +293,11 @@ echo "  Instance: ${VM}"
 if [[ -n "$DATA_DISK_SIZE" ]]; then
   echo "  Disk: ${DATA_DISK} (${DATA_DISK_SIZE}, ${DATA_DISK_TYPE})"
   echo "  State disk device-name: ${STATE_DISK_DEVICE_NAME}"
+  echo "  OSD disk: ${OSD_DISK} (${OSD_DISK_SIZE}, ${OSD_DISK_TYPE})"
+  echo "  OSD disk device-name: ${OSD_DISK_DEVICE_NAME}"
 else
   echo "  Disk: disabled"
+  echo "  OSD disk: disabled (always-on rook-ceph cannot start without a state disk and a smaller OSD disk)"
 fi
 echo "  Machine type: ${MACHINE_TYPE}"
 echo "  Confidential type: ${CONF_TYPE}"
@@ -361,6 +406,33 @@ if [[ -n "$DATA_DISK_SIZE" ]]; then
       --project "${PROJECT_ID}" \
       --size "${DATA_DISK_SIZE}" \
       --type "${DATA_DISK_TYPE}" \
+      --zone "${ZONE}"
+  fi
+
+  echo "==> checking if OSD disk exists: ${OSD_DISK}"
+  OSD_DISK_EXISTS=0
+  if run gcloud compute disks describe "${OSD_DISK}" --project "${PROJECT_ID}" --zone "${ZONE}" >/dev/null 2>&1; then
+    OSD_DISK_EXISTS=1
+  fi
+
+  if [[ "$OSD_DISK_EXISTS" -eq 1 ]] && [[ "$FORCE_OVERWRITE_DISK" -eq 0 ]]; then
+    echo "==> OSD disk ${OSD_DISK} already exists and --force-overwrite-disk not specified. Skipping creation."
+  else
+    if [[ "$OSD_DISK_EXISTS" -eq 1 ]]; then
+        echo "==> Deleting OSD disk if it already exists: ${OSD_DISK} (project ${PROJECT_ID}, zone ${ZONE})"
+        run gcloud compute disks delete "${OSD_DISK}" \
+            --project "${PROJECT_ID}" \
+            --zone "${ZONE}" \
+            --quiet || true
+        echo "==> Waiting for disk deletion: ${OSD_DISK}"
+        wait_for_disk_absent "${OSD_DISK}"
+    fi
+
+    echo "==> Creating OSD disk: ${OSD_DISK} (${OSD_DISK_SIZE}, ${OSD_DISK_TYPE}) in project ${PROJECT_ID}"
+    run gcloud compute disks create "${OSD_DISK}" \
+      --project "${PROJECT_ID}" \
+      --size "${OSD_DISK_SIZE}" \
+      --type "${OSD_DISK_TYPE}" \
       --zone "${ZONE}"
   fi
 fi
@@ -502,6 +574,7 @@ fi
 
 if [[ -n "$DATA_DISK_SIZE" ]]; then
   VM_CREATE_CMD+=(--disk="name=${DATA_DISK},mode=rw,device-name=${STATE_DISK_DEVICE_NAME}")
+  VM_CREATE_CMD+=(--disk="name=${OSD_DISK},mode=rw,device-name=${OSD_DISK_DEVICE_NAME}")
 fi
 
 if [[ "$RUN_TYPE" == "spot" ]]; then

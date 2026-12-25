@@ -44,9 +44,12 @@ VM:
   --size <vm-size>            Default: Standard_DC2es_v6
   --state-disk-size <GB>      Default: 100. 0 creates no managed data disk, so the
                               VM's own built-in disk becomes the state disk
-  --data-disk-size <GB>       Default: 0. Extra unused raw disk (LUN after the
-                              state disk). Must be smaller than --state-disk-size
-                              so the guest does not pick it as the LUKS state disk
+  --data-disk-size <GB>       Default: 64 when --state-disk-size is larger than 64,
+                              otherwise one GB smaller than the managed state disk.
+                              Extra unused raw disk (LUN after the state disk) for
+                              always-on Rook OSD. Must be smaller than
+                              --state-disk-size so the guest does not pick it as
+                              the LUKS state disk. 0 cannot raise Ceph or offer X3.
   --no-public-ip
   --force-overwrite-vm        Delete an existing VM of that name first
   --tag <key=value>           Tag for the resource group; repeatable
@@ -96,7 +99,7 @@ LOCATION="${AZURE_LOCATION:-westus3}"
 ZONE="3"
 VM_SIZE="Standard_DC2es_v6"
 STATE_DISK_SIZE="100"
-DATA_DISK_SIZE="0"
+DATA_DISK_SIZE=""
 NO_PUBLIC_IP=0
 FORCE_OVERWRITE_VM=0
 GALLERY="${AZURE_GALLERY:-sp_vm_images}"
@@ -501,8 +504,19 @@ else
 fi
 
 [[ "$STATE_DISK_SIZE" =~ ^[0-9]+$ ]] || die "--state-disk-size takes a non-negative integer, got: ${STATE_DISK_SIZE}"
+if [[ -z "$DATA_DISK_SIZE" ]]; then
+  if (( STATE_DISK_SIZE > 64 )); then
+    DATA_DISK_SIZE=64
+  elif (( STATE_DISK_SIZE > 1 )); then
+    DATA_DISK_SIZE=$((STATE_DISK_SIZE - 1))
+  else
+    DATA_DISK_SIZE=0
+  fi
+fi
 [[ "$DATA_DISK_SIZE" =~ ^[0-9]+$ ]] || die "--data-disk-size takes a non-negative integer, got: ${DATA_DISK_SIZE}"
-if [[ "$DATA_DISK_SIZE" != "0" ]]; then
+if [[ "$DATA_DISK_SIZE" == "0" ]]; then
+  echo "WARNING: --data-disk-size 0 attaches no OSD disk; always-on rook-ceph cannot start and X3 is unavailable." >&2
+else
   [[ "$STATE_DISK_SIZE" != "0" ]] || die "--data-disk-size needs a managed --state-disk-size larger than the data disk"
   (( DATA_DISK_SIZE < STATE_DISK_SIZE )) || die "--data-disk-size (${DATA_DISK_SIZE}) must be smaller than --state-disk-size (${STATE_DISK_SIZE}) so the guest does not use it as the LUKS state disk"
 fi

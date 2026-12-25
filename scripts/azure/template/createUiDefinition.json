@@ -315,12 +315,12 @@
             "name": "servicesVersion",
             "type": "Microsoft.Common.TextBox",
             "label": "Swarm services version",
-            "defaultValue": "v0.0.86",
-            "toolTip": "The pinned Super Swarm services bundle. Fetched from a public site, so it needs egress but no credential.",
+            "defaultValue": "v0.0.0-storage-tariffs-xn-r5",
+            "toolTip": "The pinned Super Swarm services bundle. Fetched from a public site, so it needs egress but no credential. Always-on rook-ceph needs a bundle whose index.json lists rook-ceph.",
             "constraints": {
               "required": true,
-              "regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
-              "validationMessage": "A pinned version, for example v0.0.86."
+              "regex": "^v[0-9A-Za-z._-]+$",
+              "validationMessage": "A pinned version, for example v0.0.0-storage-tariffs-xn-r5."
             },
             "visible": true
           },

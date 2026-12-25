@@ -160,7 +160,7 @@ class AzureTemplateTestCase(unittest.TestCase):
             "vmSize": "Standard_DC8as_v5",
             "imageId": "/subscriptions/s/resourceGroups/g/providers/Microsoft.Compute/galleries/gal/images/sp-vm-release/versions/517.0.0",
             "stateDiskSizeGb": 300,
-            "servicesVersion": "v0.0.86",
+            "servicesVersion": "v0.0.0-storage-tariffs-xn-r5",
             "networkId": "30efc648-a949-5d24-afd3-4ddef460611b",
             "globalId": "1713ee1378f959c2",
             "bootstrapBefore": "2026-12-05T03:34:20Z",
@@ -371,6 +371,22 @@ class AzureTemplateTestCase(unittest.TestCase):
         vnet = self.one_resource(self.main_template, "Microsoft.Network/virtualNetworks")
         self.assertIn("variables('checkedNetworkId')", json.dumps(vnet.get("tags")))
 
+    def test_arm_rejects_an_osd_disk_that_is_not_smaller_than_state(self):
+        """ARM has no assert, so an OSD disk as large as state has to fail evaluating a value the nodes use."""
+        variables = self.main_template["variables"]
+        self.assertIn("checkedDataDiskSizeGb", variables)
+        guard = variables["checkedDataDiskSizeGb"]
+        self.assertIn("osdDiskOk", guard)
+        self.assertIn("int(variables('osdDiskFailure'))", guard)
+        nested = self.one_resource(self.main_template, "Microsoft.Resources/deployments")
+        self.assertIn(
+            "variables('checkedDataDiskSizeGb')",
+            json.dumps(nested["properties"]["parameters"]),
+            "the nodes must take dataDiskSizeGb through the guard, or the guard can be optimised away",
+        )
+        self.assertIn("dataDiskSizeGb", variables["osdDiskFailure"])
+        self.assertIn("stateDiskSizeGb", variables["osdDiskFailure"])
+
     def test_the_minted_identity_is_not_random(self):
         variables = self.main_template["variables"]
         self.assertNotIn(
@@ -444,6 +460,11 @@ class AzureTemplateTestCase(unittest.TestCase):
         self.assertEqual(state_disk_parameter["defaultValue"], 300)
         self.assertEqual(self.main_template["parameters"]["dataDiskSizeGb"]["defaultValue"], 64)
         self.assertEqual(
+            self.main_template["parameters"]["dataDiskSizeGb"]["minValue"],
+            1,
+            "always-on rook-ceph needs an unused OSD disk; 0 is not a supported one-click mode",
+        )
+        self.assertEqual(
             state_disk_parameter["minValue"],
             300,
             "300 GB of Premium SSD is a P20, where swarm-images-load took 149-184 s of its 840 s cap; a P10 has a quarter of the IOPS and is unmeasured",
@@ -452,22 +473,11 @@ class AzureTemplateTestCase(unittest.TestCase):
         parameters = {
             "nodeNames": ["swarm-node-1"],
             "stateDiskSizeGb": 300,
-            "dataDiskSizeGb": 0,
+            "dataDiskSizeGb": 64,
         }
-        data_disks = arm.evaluate(
-            vm["properties"]["storageProfile"]["dataDisks"],
-            parameters,
-            copy_index=0,
-        )
-        self.assertEqual(len(data_disks), 1, "dataDiskSizeGb 0 still creates only the state disk")
-        data_disk = data_disks[0]
-        self.assertEqual(data_disk["lun"], 0)
-        self.assertEqual(data_disk["managedDisk"]["storageAccountType"], "Premium_LRS")
-        self.assertEqual(data_disk["diskSizeGB"], 300)
-
         osd_disks = arm.evaluate(
             vm["properties"]["storageProfile"]["dataDisks"],
-            {**parameters, "dataDiskSizeGb": 64},
+            parameters,
             copy_index=0,
         )
         self.assertEqual(len(osd_disks), 2)
@@ -486,7 +496,11 @@ class AzureTemplateTestCase(unittest.TestCase):
             r"/images/sp-vm-release/versions/\d+\.0\.0$",
             "the pin has to be a release build, whose mrEnclave values the trusted registry enforces",
         )
-        self.assertRegex(self.main_template["parameters"]["servicesVersion"]["defaultValue"], r"^v\d+\.\d+\.\d+$")
+        self.assertEqual(
+            self.main_template["parameters"]["servicesVersion"]["defaultValue"],
+            "v0.0.0-storage-tariffs-xn-r5",
+            "always-on rook-ceph needs a published bundle whose index.json lists rook-ceph",
+        )
         # Routing one id into whichever imageReference property fits is what lets
         # the same template boot a direct, a community and a shared gallery.
         reference = self.nested_template["variables"]["imageReference"]

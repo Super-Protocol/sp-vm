@@ -62,9 +62,9 @@ param availabilityZones array = [
 @description('State disk size in GB. 300 GB of Premium SSD is a P20, which is the tier swarm-images-load was measured on: 149 s (TDX) and 184 s (SEV-SNP) against its 840 s cap. A 100 GB disk is a P10 — a quarter of the IOPS — and nobody has measured the import there, so the floor is 300 and not lower.')
 param stateDiskSizeGb int = 300
 
-@minValue(0)
+@minValue(1)
 @maxValue(4096)
-@description('Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. 0 creates no extra disk. Must be smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk.')
+@description('Unused raw data disk in GB, attached after the state disk for Rook OSD. Default 64. Must be strictly smaller than stateDiskSizeGb: the guest picks the largest extra disk as the LUKS state disk. Always-on rook-ceph cannot start without this disk.')
 param dataDiskSizeGb int = 64
 
 // The pin is a hard dependency, not a default to bump casually: the script that
@@ -76,8 +76,8 @@ param dataDiskSizeGb int = 64
 @description('sp-vm image to boot. A full Compute Gallery image version id, a /CommunityGalleries/... id or a /SharedGalleries/... id. Must be a release build that supports the inline provider_config descriptor, and whose mrEnclave values are in the trusted registry.')
 param imageId string = '/subscriptions/5efdd00a-be78-4dda-9d37-ab57482ed4dd/resourceGroups/sp-vm-images/providers/Microsoft.Compute/galleries/sp_vm_images/images/sp-vm-release/versions/523.0.0'
 
-@description('Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — "develop" is republished in place.')
-param servicesVersion string = 'v0.0.86'
+@description('Pinned Super Swarm services bundle. The one version a credential-free config still has to carry: the bundles come from a public GitHub Pages site, so they need egress but no token (ADR D4). Pin it — "develop" is republished in place. Always-on rook-ceph needs a bundle whose index.json lists rook-ceph.')
+param servicesVersion string = 'v0.0.0-storage-tariffs-xn-r5'
 
 // ---------------------------------------------------------------------------
 // Customer domain (ADR D5)
@@ -163,6 +163,14 @@ var identityOk = identitySupplied || (identityAbsent && clusterIdentity == 'new'
 // so it cannot be optimised out of the deployment either.
 var identityFailure = 'Super Swarm parameter check failed for cluster "${clusterName}": clusterIdentity is "${clusterIdentity}" but networkId / bootstrapBefore / globalId were not all supplied. Pass all three back from the first deployment outputs (clusterIdentity=existing), or pass none of them with clusterIdentity=new to create a NEW cluster. Minting them over a live cluster strands its nodes and re-opens its creation window - see scripts/azure/template/README.md.'
 var checkedNetworkId = identityOk ? effectiveNetworkId : string(int(identityFailure))
+
+// ARM has no assert. dataDiskSizeGb >= stateDiskSizeGb would make the guest
+// LUKS-format the OSD disk. Fail by evaluating int() of a non-number, the same
+// technique as the identity guard. Interpolating clusterName keeps Bicep from
+// folding the call away at compile time.
+var osdDiskOk = dataDiskSizeGb > 0 && dataDiskSizeGb < stateDiskSizeGb
+var osdDiskFailure = 'Super Swarm parameter check failed for cluster "${clusterName}": dataDiskSizeGb (${dataDiskSizeGb}) must be greater than 0 and smaller than stateDiskSizeGb (${stateDiskSizeGb}). The guest picks the largest extra disk as the LUKS state disk, and always-on rook-ceph needs a separate unused OSD disk.'
+var checkedDataDiskSizeGb = osdDiskOk ? dataDiskSizeGb : int(osdDiskFailure)
 
 // ---------------------------------------------------------------------------
 // Derived names and addresses
@@ -402,7 +410,7 @@ module nodes 'nodes.bicep' = {
     vmSize: vmSize
     imageId: imageId
     stateDiskSizeGb: stateDiskSizeGb
-    dataDiskSizeGb: dataDiskSizeGb
+    dataDiskSizeGb: checkedDataDiskSizeGb
     servicesVersion: servicesVersion
     networkId: checkedNetworkId
     globalId: effectiveGlobalId

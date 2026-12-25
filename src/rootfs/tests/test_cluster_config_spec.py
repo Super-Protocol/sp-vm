@@ -53,7 +53,7 @@ class ClusterConfigSpecTest(unittest.TestCase):
         self.assertEqual(spec["nodes"][0]["data_disk_size"], 64)
         self.assertEqual(spec["nodes"][0]["state_disk_size"], 300)
 
-    def test_explicit_zero_data_disk_is_kept(self):
+    def test_explicit_zero_data_disk_is_rejected(self):
         path = self.write_spec(
             {
                 "size": "Standard_DC8es_v6",
@@ -63,9 +63,8 @@ class ClusterConfigSpecTest(unittest.TestCase):
             }
         )
         result = self.run_spec(path)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        spec = json.loads(result.stdout)
-        self.assertEqual(spec["nodes"][0]["data_disk_size"], 0)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("always-on rook-ceph", result.stderr)
 
     def test_smaller_data_disk_is_accepted(self):
         path = self.write_spec(

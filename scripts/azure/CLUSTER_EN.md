@@ -217,8 +217,9 @@ nodes:                              # at least 3; the first one is the bootstrap
 - A node can set only `size`, `location`, `zone`, `state_disk_size`,
   `data_disk_size`. **Its name cannot be set** (see [node names](#node-names)).
   `data_disk_size` attaches an extra unused raw disk for Rook OSD. It must be
-  smaller than `state_disk_size`, because the guest treats the largest extra
-  disk as the LUKS state disk.
+  greater than 0 and smaller than `state_disk_size`, because the guest treats
+  the largest extra disk as the LUKS state disk. Always-on rook-ceph cannot
+  raise Ceph or offer X3 without that disk.
 - The size picks the platform: `Standard_DC*es_v6` is Intel TDX,
   `Standard_DC*as_v5` is AMD SEV-SNP. One cluster can mix them.
 - Regions and zones can be mixed too: nodes talk over public IPs.

@@ -132,9 +132,9 @@ SP_TEST_EXISTING_SERVICES="rke2:rook-ceph" run_script
 created_rook "$log" && fail "an existing rke2:rook-ceph ClusterService was rewritten"
 grep -q 'get ClusterServices rke2:rook-ceph' "$log" || fail "the existing ClusterService was never looked up"
 
-# 6. Missing plugin manifest is a clear error, but must not abort later launchers.
+# 6. Missing plugin manifest must fail closed: always-on rook-ceph cannot boot without the bundle.
 MANIFEST_OVERRIDE="$test_root/etc/swarm-services/rook-ceph/missing.yaml" run_script
-[[ "$run_status" -eq 0 ]] || fail "missing manifest aborted swarm-services with $run_status"
+[[ "$run_status" -ne 0 ]] || fail "missing manifest succeeded; always-on rook-ceph must fail closed"
 created_rook "$log" && fail "missing manifest still created the ClusterService"
 
 # 7. Missing rke2 policy must not invent a new policy.
