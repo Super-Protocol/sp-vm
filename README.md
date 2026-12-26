@@ -33,6 +33,34 @@ docker buildx build -t sp-vm --allow security.insecure src --output type=local,d
 
 The build artifacts will be located in the $(pwd)/out directory.
 
+### Ubuntu snapshot fallback for the full image
+
+`scripts/build_image.sh` and the `Build SuperProtocol OS image` workflow try
+Canonical first. If fetching Ubuntu snapshot data fails, they retry with a
+local mirror of the same snapshot. The mirror verifies signed Ubuntu indexes
+and checks package SHA-256 hashes before caching them. The finished guest keeps
+the standard Ubuntu APT sources and the original snapshot pin.
+
+On a Linux host with local Docker Buildx, Python 3.11+, curl with HTTP/2,
+`gpgv` and `ubuntu-keyring`, you can also wrap a direct build:
+
+```bash
+python3 scripts/build_with_snapshot_fallback.py -- \
+  docker buildx build --allow security.insecure --progress plain \
+    --output type=local,dest=./out src
+```
+
+Pass your usual build contexts or secrets and put the build context last.
+The mirror downloads missing files on demand and caches them under
+`${XDG_CACHE_HOME:-$HOME/.cache}/sp-vm/image-apt-mirror`. To seed it from a
+downloaded folder containing the snapshot ID as a subdirectory, use
+`--seed-mirror /path/to/apt-mirror`, or set `SP_VM_APT_SNAPSHOT_SEED` for
+`scripts/build_image.sh`. CI uses `/srv/sp-runners/apt-snapshot` when present.
+During a complete snapshot outage, the cache or seed must already contain the
+signed metadata. Packages can also be fetched from Ubuntu archives when their
+SHA-256 matches that metadata.
+The wrapper also accepts `--cache-dir` and `--no-fallback`.
+
 ## Reference Values
 
 Every release publishes signed, standard Reference Values (a COSE_Sign1-signed
