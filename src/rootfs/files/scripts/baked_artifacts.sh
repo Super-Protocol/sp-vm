@@ -69,7 +69,7 @@ AUTH_SERVICE_IMAGE_DIGEST="${AUTH_SERVICE_IMAGE_DIGEST:-sha256:85e141cc0459a2fb0
 # it is not under ghcr.io/super-protocol/swarm-cloud at all.
 # The AMD prerelease resolves missing SNP certificate chains on the verifier
 # and checks the signed CRL for report-only QEMU and Azure guests.
-BAKED_PKI_AUTHORITY_VERSION="${BAKED_PKI_AUTHORITY_VERSION:-v5.3.3-amd-air-gapped.4}"
+BAKED_PKI_AUTHORITY_VERSION="${BAKED_PKI_AUTHORITY_VERSION:-v5.3.3-amd-air-gapped.5}"
 
 RELEASE_ASSETS="$(cat <<RECORDS
 Super-Protocol/swarm-db ${SWARM_DB_RELEASE} ${SWARM_DB_ASSET} ${SWARM_DB_ASSET_SHA256}

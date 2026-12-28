@@ -35,40 +35,46 @@ and `swarm_db.bootstrap: false` turns the empty combination above into a
 configuration error. See `detect_swarm_pki_state` in
 `src/rootfs/files/configs/pki-service/scripts/pki_configure_helper.py`.
 
-## Attestation mode
+## Attestation servers
 
-`attestation.mode` selects where Intel TDX collateral comes from. The same
-section is required on the first VM and on every VM that joins. An omitted
-section means `online`.
+Configure each verifier in `/sp/swarm/config.yaml`. All fields are optional.
+With no endpoints the verifier uses public Intel PCS and AMD KDS.
 
 ```yaml
 attestation:
-  mode: offline
   tdx:
     pccsUrl: https://pccs.site.internal:8081/sgx/certification/v4/
     pccsCaPem: |
       -----BEGIN CERTIFICATE-----
       ...
       -----END CERTIFICATE-----
+  snp:
+    kdsUrl: https://kds.site.internal:8443
+    kdsCaPem: |
+      -----BEGIN CERTIFICATE-----
+      ...
+      -----END CERTIFICATE-----
 ```
 
-`online` keeps the in-guest PCCS and ignores `attestation.tdx`. `offline`
-requires `pccsUrl`. Supply `pccsCaPem` only for a private CA. `pccsUrl` may be the site origin
-(`https://pccs.site.internal:8081`) or the certification URL above. The guest
-stores `https://<origin>/sgx/certification/v4/` in QCNL and in the sync-client
-config. `tdx-collateral.service` rewrites `/etc/sgx_default_qcnl.conf` to that
-URL, trusts the given CA for QPL, and does not start `pccs.service`. There is
-no fallback to localhost or to Intel.
+Use HTTPS. PCCS accepts an origin or its v4 certification endpoint. KDS
+allows a path prefix. Omit the corresponding PEM for a publicly trusted
+server. A private bundle requires its own URL and may contain several PEM
+certificates during CA rotation. The verifier applies each bundle only to
+that service. Redirects and fallback to public endpoints are disabled.
 
-The Authority, certificate generator and sync client verify TDX evidence in
-WASM. An optional private CA applies only to the PCCS HTTPS client. Other Node
-requests keep their standard trust store. Native quote generation still uses QPL.
+The Authority, certificate generator (including restore) and sync client
+receive both settings regardless of the guest CPU. In a disconnected
+network, configure both endpoints for mixed Intel/AMD verification. The
+Cached KDS administrator controls online fetching or manual imports. On
+`CERTIFICATE_PENDING`, transfer the requested endorsement and retry after
+the stated delay. Supply current signed CRLs.
 
-Before either PKI unit starts, `get-vm-mode` runs
-`pki-cert-generator get-attestation-type` when the mode is `offline`. The only
-accepted result is `tdx`. `tdx-azure`, `tdx-google`, `sev-snp`,
-`sev-snp-azure`, and `untrusted` fail the unit and no certificate is issued.
-`online` does not move that check into `get-vm-mode`.
+Upgrade the Authority and its service plugin before upgrading clients.
+Legacy `attestation.mode` and `attestationMode` fields are ignored. Review
+any previously inactive URLs before migration. No certificate reissue is
+needed solely for removing the mode. Guest QCNL provisioning is retained
+pending hardware validation. It only receives the Intel settings.
+This setting does not configure measurement downloads, MAA or NVIDIA.
 
 ## Sequence
 

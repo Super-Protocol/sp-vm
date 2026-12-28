@@ -352,7 +352,7 @@ class ReadNvtrustTest(unittest.TestCase):
                 "ocspUrl": "https://ocsp.example",
             },
         )
-        self.assertEqual(rendered["pki_authority"]["attestationMode"], "online")
+        self.assertNotIn("attestationMode", rendered["pki_authority"])
 
     def test_sync_client_keeps_amd_mirror_settings_for_pinned_and_discovered_roots(self):
         settings = {
@@ -364,40 +364,40 @@ class ReadNvtrustTest(unittest.TestCase):
             data["pki_authority"].update(settings)
             rendered = helper.build_sync_client_pki_authority(data)["pki_authority"]
             self.assertEqual({key: rendered[key] for key in settings}, settings)
-            self.assertEqual(rendered["attestationMode"], "online")
+            self.assertNotIn("attestationMode", rendered)
 
-    def test_sync_client_records_offline_attestation_mode(self):
+    def test_sync_client_forwards_private_pccs(self):
         rendered = helper.build_sync_client_pki_authority({
             **config(**FULL_PEER_INFO),
             "attestation": {
                 "mode": "offline",
                 "tdx": {
                     "pccsUrl": "https://pccs.example/sgx/certification/v4/",
-                    "pccsCaPem": CA,
+                    "pccsCaPem": CA_PEM,
                 },
             },
         })
-        self.assertEqual(rendered["pki_authority"]["attestationMode"], "offline")
-        self.assertEqual(rendered["pki_authority"]["pccsCaPem"].strip(), CA.strip())
+        self.assertNotIn("attestationMode", rendered["pki_authority"])
+        self.assertEqual(rendered["pki_authority"]["pccsCaPem"].strip(), CA_PEM.strip())
         self.assertEqual(
             rendered["pki_authority"]["pccsUrl"],
             "https://pccs.example/sgx/certification/v4/",
         )
         self.assertNotIn("pccsUrl", helper.build_sync_client_pki_authority(config())["pki_authority"])
 
-    def test_sync_client_records_attestation_mode_on_the_discovery_path(self):
+    def test_sync_client_forwards_pccs_on_the_discovery_path(self):
         rendered = helper.build_sync_client_pki_authority({
             **self_assembly_config(),
             "attestation": {
                 "mode": "offline",
                 "tdx": {
                     "pccsUrl": "https://pccs.example/sgx/certification/v4/",
-                    "pccsCaPem": CA,
+                    "pccsCaPem": CA_PEM,
                 },
             },
         })
-        self.assertEqual(rendered["pki_authority"]["attestationMode"], "offline")
-        self.assertEqual(rendered["pki_authority"]["pccsCaPem"].strip(), CA.strip())
+        self.assertNotIn("attestationMode", rendered["pki_authority"])
+        self.assertEqual(rendered["pki_authority"]["pccsCaPem"].strip(), CA_PEM.strip())
         self.assertEqual(
             rendered["pki_authority"]["pccsUrl"],
             "https://pccs.example/sgx/certification/v4/",
@@ -450,116 +450,36 @@ class ReadNvtrustTest(unittest.TestCase):
         self.assertEqual(patched["certificates"][0]["networkType"], "untrusted")
 
 
-CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+import ssl
+CA_PEM = ssl.DER_cert_to_PEM_cert(ssl.create_default_context().get_ca_certs(binary_form=True)[0])
 
 
 class ReadAttestationTest(unittest.TestCase):
-    def test_absent_section_is_online(self):
-        self.assertEqual(helper.read_attestation({}), {"mode": "online"})
+    def test_mode_is_ignored_and_both_services_are_independent(self):
+        for legacy in ("offline", "online", "unknown", None):
+            self.assertEqual(helper.parse_attestation({"attestation": {"mode": legacy}}), {})
+            for data in (config(**FULL_PEER_INFO), self_assembly_config()):
+                data["attestation"] = {
+                    "mode": legacy,
+                    "tdx": {"pccsUrl": "https://intel.example"},
+                    "snp": {"kdsUrl": "https://amd.example/prefix/", "kdsCaPem": CA_PEM * 2},
+                }
+                output = helper.build_sync_client_pki_authority(data)["pki_authority"]
+                self.assertNotIn("attestationMode", output)
+                self.assertNotIn("pccsCaPem", output)
+                self.assertEqual(output["pccsUrl"], "https://intel.example/sgx/certification/v4/")
+                self.assertEqual(output["kdsUrl"], "https://amd.example/prefix")
+                self.assertEqual(output["kdsCaPem"], CA_PEM * 2)
 
-    def test_online_ignores_tdx(self):
-        self.assertEqual(
-            helper.read_attestation({"attestation": {"mode": "online", "tdx": {}}}),
-            {"mode": "online"},
-        )
-
-    def test_offline_accepts_public_tls(self):
-        settings = {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example"}}
-        rendered = {}
-        helper.apply_sync_client_attestation(rendered, {"attestation": settings})
-        self.assertNotIn("pccsCaPem", rendered)
-        self.assertEqual(rendered["pccsUrl"], "https://pccs.example/sgx/certification/v4/")
-
-    def test_offline_requires_url_and_valid_optional_ca(self):
-        for section in (
-            {"mode": "offline"},
-            {"mode": "offline", "tdx": {}},
-            {"mode": "offline", "tdx": {"pccsUrl": "http://pccs.example/", "pccsCaPem": CA_PEM}},
-            {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/", "pccsCaPem": "nope"}},
-            {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/other", "pccsCaPem": CA_PEM}},
-        ):
-            with self.subTest(section=section):
-                with self.assertRaises(ValueError):
-                    helper.read_attestation({"attestation": section})
-
-    def test_offline_returns_url_and_pem(self):
-        rendered = helper.read_attestation({
-            "attestation": {
-                "mode": "offline",
-                "tdx": {
-                    "pccsUrl": " https://pccs.example/sgx/certification/v4/ ",
-                    "pccsCaPem": CA_PEM.strip(),
-                },
-            }
-        })
-        self.assertEqual(rendered["mode"], "offline")
-        self.assertEqual(rendered["pccsUrl"], "https://pccs.example/sgx/certification/v4/")
-        self.assertTrue(rendered["pccsCaPem"].endswith("\n"))
-
-    def test_offline_origin_is_stored_as_the_certification_url(self):
-        rendered = helper.read_attestation({
-            "attestation": {
-                "mode": "offline",
-                "tdx": {
-                    "pccsUrl": "https://pccs.example:8081",
-                    "pccsCaPem": CA_PEM,
-                },
-            }
-        })
-        self.assertEqual(
-            rendered["pccsUrl"],
-            "https://pccs.example:8081/sgx/certification/v4/",
-        )
-
-    def test_unknown_key_is_rejected(self):
-        with self.assertRaises(ValueError):
-            helper.read_attestation({"attestation": {"mode": "online", "cache": True}})
-
-    def test_get_vm_mode_rejects_offline_without_url(self):
-        data = config(bootstrap=True)
-        data["attestation"] = {"mode": "offline"}
-        with tempfile.TemporaryDirectory() as tmp:
-            config_path = Path(tmp) / "config.yaml"
-            output_path = Path(tmp) / "mode"
-            config_path.write_text(yaml.dump(data), encoding="utf-8")
-            self.assertEqual(helper.run_get_vm_mode(config_path, output_path), 255)
-            self.assertFalse(output_path.exists())
-
-    def test_get_vm_mode_rejects_non_tdx_when_offline(self):
-        data = config(bootstrap=True)
-        data["attestation"] = {
-            "mode": "offline",
-            "tdx": {"pccsUrl": "https://pccs.example/sgx/certification/v4/", "pccsCaPem": CA_PEM},
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            config_path = Path(tmp) / "config.yaml"
-            output_path = Path(tmp) / "mode"
-            config_path.write_text(yaml.dump(data), encoding="utf-8")
-            original = helper.detect_cpu_type
-            helper.detect_cpu_type = lambda cpu_type_path=None: "tdx-azure"
-            try:
-                self.assertEqual(helper.run_get_vm_mode(config_path, output_path), 255)
-                self.assertFalse(output_path.exists())
-            finally:
-                helper.detect_cpu_type = original
-
-    def test_get_vm_mode_accepts_tdx_when_offline(self):
-        data = config(bootstrap=True)
-        data["attestation"] = {
-            "mode": "offline",
-            "tdx": {"pccsUrl": "https://pccs.example/sgx/certification/v4/", "pccsCaPem": CA_PEM},
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            config_path = Path(tmp) / "config.yaml"
-            output_path = Path(tmp) / "mode"
-            config_path.write_text(yaml.dump(data), encoding="utf-8")
-            original = helper.detect_cpu_type
-            helper.detect_cpu_type = lambda cpu_type_path=None: "tdx"
-            try:
-                self.assertEqual(helper.run_get_vm_mode(config_path, output_path), 0)
-                self.assertEqual(output_path.read_text(encoding="utf-8").strip(), "init")
-            finally:
-                helper.detect_cpu_type = original
+    def test_invalid_collateral_settings(self):
+        for options in ({"other": {}}, {"tdx": {"pccsCaPem": CA_PEM}},
+                        {"tdx": {"pccsUrl": "https://example.org/foo"}},
+                        {"snp": {"kdsUrl": "https://example.org", "kdsCaPem": "bad"}},
+                        {"snp": {"kdsUrl": "https://a@b"}}, {"snp": {"kdsUrl": ""}},
+                        {"snp": {"kdsUrl": "http://example.org"}},
+                        {"snp": {"kdsUrl": "https://example.org?x"}}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                helper.parse_attestation({"attestation": options})
 
     def test_apply_writes_local_qcnl_for_online(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -569,8 +489,8 @@ class ReadAttestationTest(unittest.TestCase):
             ca.write_text(CA_PEM, encoding="utf-8")
             mode = root / "mode"
             self.assertEqual(
-                helper.apply_tdx_collateral({}, qcnl, ca, mode),
-                "online",
+                helper.apply_tdx_collateral({}, qcnl, ca),
+                False,
             )
             text = qcnl.read_text(encoding="utf-8")
             self.assertIn("https://localhost:8081/sgx/certification/v4/", text)
@@ -595,7 +515,6 @@ class ReadAttestationTest(unittest.TestCase):
                 },
                 qcnl,
                 ca,
-                mode,
             )
             text = qcnl.read_text(encoding="utf-8")
             self.assertIn("https://pccs.example/sgx/certification/v4/", text)
@@ -604,7 +523,7 @@ class ReadAttestationTest(unittest.TestCase):
             rendered = helper.render_qcnl(quoted, True)
             self.assertIn(json.dumps(quoted), rendered)
             self.assertEqual(ca.read_text(encoding="utf-8"), CA_PEM)
-            self.assertEqual(mode.read_text(encoding="utf-8").strip(), "offline")
+            self.assertFalse(mode.exists())
 
     def test_public_pccs_removes_the_previous_site_ca(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -613,40 +532,10 @@ class ReadAttestationTest(unittest.TestCase):
             ca.write_text(CA_PEM, encoding="utf-8")
             helper.apply_tdx_collateral(
                 {"attestation": {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example"}}},
-                root / "qcnl", ca, root / "mode",
+                root / "qcnl", ca,
             )
             self.assertFalse(ca.exists())
             self.assertTrue(json.loads((root / "qcnl").read_text())["use_secure_cert"])
-
-    def test_apply_collateral_rejects_non_tdx_before_writing(self):
-        data = {
-            "attestation": {
-                "mode": "offline",
-                "tdx": {
-                    "pccsUrl": "https://pccs.example/sgx/certification/v4/",
-                    "pccsCaPem": CA_PEM,
-                },
-            }
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            config_path = root / "config.yaml"
-            config_path.write_text(yaml.dump(data), encoding="utf-8")
-            qcnl = root / "qcnl.conf"
-            ca = root / "pccs-site.crt"
-            mode = root / "mode"
-            original = helper.detect_cpu_type
-            helper.detect_cpu_type = lambda cpu_type_path=None: "tdx-azure"
-            try:
-                self.assertEqual(
-                    helper.run_apply_tdx_collateral(config_path, qcnl, ca, mode),
-                    1,
-                )
-            finally:
-                helper.detect_cpu_type = original
-            self.assertFalse(qcnl.exists())
-            self.assertFalse(ca.exists())
-            self.assertFalse(mode.exists())
 
     def test_cert_init_does_not_require_pccs_directly(self):
         unit = (SRC / "rootfs/files/configs/pki-service/systemd/pki-cert-init.service").read_text(
@@ -1537,7 +1426,6 @@ class SelfAssemblySyncClientConfig(unittest.TestCase):
                     "10.0.0.5:9443",
                     "10.0.0.6:9443",
                 ],
-                "attestationMode": "online",
             },
         )
 
@@ -1610,8 +1498,7 @@ class SelfAssemblySyncClientConfig(unittest.TestCase):
                 "  networkID: swarm-9f1c0c5e\n"
                 "  servers:\n"
                 "  - 10.0.0.4:9443\n"
-                "  - 10.0.0.6:9443\n"
-                "  attestationMode: online\n",
+                "  - 10.0.0.6:9443\n",
             )
 
 
@@ -1644,8 +1531,7 @@ class LegacySyncClientConfigIsByteIdentical(unittest.TestCase):
                 "    -----END CERTIFICATE-----\n"
                 "  networkID: swarm\n"
                 "  servers:\n"
-                "  - 10.0.0.10:9443\n"
-                "  attestationMode: online\n",
+                "  - 10.0.0.10:9443\n",
             )
 
     def test_the_real_cluster_sh_renderer_produces_that_config(self):
@@ -2132,19 +2018,23 @@ class RootNetworkIdRendering(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     helper.read_network_id({"networkID": value}, required=False)
 
-    def test_cert_generator_receives_only_scoped_tdx_settings(self):
+    def test_cert_generator_preserves_both_services_on_init_and_restore(self):
         data = self_assembly_config()
         data["attestation"] = {
             "mode": "offline",
             "tdx": {"pccsUrl": "https://pccs.example", "pccsCaPem": CA_PEM},
+            "snp": {"kdsUrl": "https://kds.example/", "kdsCaPem": CA_PEM * 2},
         }
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self._configure(tmp, data), 0)
             rendered = yaml.safe_load(self.output_path.read_text(encoding="utf-8"))
-            self.assertEqual(rendered["tdx"], {
-                "pccsUrl": "https://pccs.example/sgx/certification/v4/",
-                "pccsCaPem": CA_PEM,
-            })
+            for output in (rendered, helper.restore_template(copy.deepcopy(rendered))):
+                self.assertEqual(output["tdx"], {
+                    "pccsUrl": "https://pccs.example/sgx/certification/v4/",
+                    "pccsCaPem": CA_PEM,
+                })
+                self.assertEqual(output["sev"]["kdsUrl"], "https://kds.example")
+                self.assertEqual(output["sev"]["kdsCaPem"], CA_PEM * 2)
 
     def test_run_configure_renders_the_declared_network_id(self):
         self.assertEqual(

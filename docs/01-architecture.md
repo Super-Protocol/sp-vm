@@ -56,12 +56,10 @@ validates the
 and the resulting `mrEnclave`. Only after this validation is the root CA used
 to verify certificates issued within that Swarm.
 
-Intel TDX collateral can come from the in-guest PCCS (`attestation.mode:
-online`, the default) or from a site PCCS (`offline`). Offline does not change
-the trust anchor: the PCK chain and TCB Info are still signed by Intel. The
-mode is the same on every VM. A guest that is not bare-metal `tdx` does not
-boot in `offline`, and the PKI Authority rejects a challenge whose mode or CPU
-type does not match.
+Intel TDX and AMD SEV-SNP verification use WASM. Each verifier can use public
+Intel PCS and AMD KDS or [independent site endpoints](02-first-vm-bootstrap.md#attestation-servers).
+Intel and AMD signing roots stay fixed. TLS settings only authenticate the
+transport. Nodes with different collateral sources can join the same swarm.
 
 ## PKI Authority
 
