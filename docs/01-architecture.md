@@ -56,8 +56,8 @@ validates the
 and the resulting `mrEnclave`. Only after this validation is the root CA used
 to verify certificates issued within that Swarm.
 
-Intel TDX and AMD SEV-SNP verification use WASM. Each verifier can use public
-Intel PCS and AMD KDS or [independent site endpoints](02-first-vm-bootstrap.md#attestation-servers).
+Intel TDX and AMD SEV-SNP verification use WASM. Guest verifiers use the local
+Intel PCCS and public AMD KDS by default, or [independent site endpoints](02-first-vm-bootstrap.md#attestation-servers).
 Intel and AMD signing roots stay fixed. TLS settings only authenticate the
 transport. Nodes with different collateral sources can join the same swarm.
 

@@ -2026,9 +2026,24 @@ def parse_attestation(config: dict) -> dict:
     return result
 
 
+_LOCAL_PCCS_CA = Path("/etc/swarm/pccs-local-ca.pem")
+
+
+def resolve_attestation(config: dict) -> dict:
+    """Resolve the guest default only after tdx-collateral has prepared TLS."""
+    settings = parse_attestation(config)
+    if "tdx" not in settings:
+        local = {
+            "pccsUrl": "https://127.0.0.1:8081/sgx/certification/v4/",
+            "pccsCaPem": _LOCAL_PCCS_CA.read_text(encoding="utf-8"),
+        }
+        settings.update(parse_attestation({"attestation": {"tdx": local}}))
+    return settings
+
+
 def apply_sync_client_attestation(rendered_pki_authority: dict, config_data: dict) -> None:
     rendered_pki_authority.pop("attestationMode", None)
-    for section, settings in parse_attestation(config_data).items():
+    for section, settings in resolve_attestation(config_data).items():
         rendered_pki_authority.pop("pccsCaPem" if section == "tdx" else "kdsCaPem", None)
         rendered_pki_authority.update(settings)
 
@@ -2143,7 +2158,7 @@ def run_configure(template_path: Path, output_path: Path, mode: str = VM_MODE_IN
             template_data, network_type, nvtrust, network_id
         )
 
-        for section, settings in parse_attestation(swarm_config).items():
+        for section, settings in resolve_attestation(swarm_config).items():
             rendered_data.setdefault(section, {}).update(settings)
 
         if mode == VM_MODE_RESTORE:

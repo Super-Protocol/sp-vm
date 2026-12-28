@@ -38,7 +38,19 @@ configuration error. See `detect_swarm_pki_state` in
 ## Attestation servers
 
 Configure each verifier in `/sp/swarm/config.yaml`. All fields are optional.
-With no endpoints the verifier uses public Intel PCS and AMD KDS.
+Without explicit endpoints, guest PKI clients and PKI Authority use
+`https://127.0.0.1:8081/sgx/certification/v4/` and public AMD KDS.
+Only the local PCCS contacts Intel PCS on cache misses. The guest verifies
+its HTTPS listener and publishes its public certificate in
+`/etc/swarm/pccs-local-ca.pem` for scoped trust. Missing local trust fails
+configuration. There is no direct Intel PCS fallback. The Authority uses
+host networking and receives the PEM in its read-only application config.
+QCNL remains configured separately for native compatibility.
+
+Setting `pccsUrl` stops the guest PCCS and selects the site server.
+Setting only `kdsUrl` leaves the local PCCS enabled. Apply endpoint changes
+at guest boot. After replacing a local identity, rerun collateral setup
+and reapply the Authority plugin to refresh its configuration.
 
 ```yaml
 attestation:
@@ -69,7 +81,8 @@ Cached KDS administrator controls online fetching or manual imports. On
 `CERTIFICATE_PENDING`, transfer the requested endorsement and retry after
 the stated delay. Supply current signed CRLs.
 
-Upgrade the Authority and its service plugin before upgrading clients.
+Deploy the guest image with the matching Authority plugin. Older guests
+do not provide the local certificate required by the new plugin.
 Legacy `attestation.mode` and `attestationMode` fields are ignored. Review
 any previously inactive URLs before migration. No certificate reissue is
 needed solely for removing the mode. Guest QCNL provisioning is retained

@@ -10,7 +10,12 @@ PRIVATE_KEY="${KEY_DIR}/private.pem"
 CSR="${KEY_DIR}/csr.pem"
 CERTIFICATE="${KEY_DIR}/file.crt"
 
-if [[ -s "$PRIVATE_KEY" && -s "$CSR" && -s "$CERTIFICATE" ]]; then
+# Upgrade CN-only identities and replace expired or mismatched key pairs.
+if [[ -s "$PRIVATE_KEY" && -s "$CERTIFICATE" ]] &&
+    openssl verify -trusted "$CERTIFICATE" -check_ss_sig -verify_ip 127.0.0.1 "$CERTIFICATE" >/dev/null &&
+    openssl x509 -in "$CERTIFICATE" -noout -ext subjectAltName | grep -qw 'DNS:localhost' &&
+    openssl x509 -in "$CERTIFICATE" -checkend 86400 -noout >/dev/null &&
+    openssl pkey -in "$PRIVATE_KEY" -passin pass: -pubout | cmp -s - <(openssl x509 -in "$CERTIFICATE" -pubkey -noout); then
     exit 0
 fi
 
@@ -31,6 +36,7 @@ openssl req \
     -subj '/CN=localhost'
 openssl x509 \
     -req \
+    -extfile <(echo 'subjectAltName=DNS:localhost,IP:127.0.0.1') \
     -days 3650 \
     -in "${temporary_dir}/csr.pem" \
     -signkey "${temporary_dir}/private.pem" \

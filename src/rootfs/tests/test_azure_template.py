@@ -289,7 +289,10 @@ class AzureTemplateTestCase(unittest.TestCase):
                     [f"{address}:{PKI_PORT}" for address in others],
                 )
 
-                sync_client = helper.build_sync_client_pki_authority(config)["pki_authority"]
+                # The template runs outside a guest, without a boot-generated PCCS certificate.
+                from unittest.mock import patch
+                with patch.object(helper, "resolve_attestation", return_value={}):
+                    sync_client = helper.build_sync_client_pki_authority(config)["pki_authority"]
                 self.assertEqual(sync_client["caDiscovery"], "peers")
                 self.assertEqual(sync_client["servers"], [f"{address}:{PKI_PORT}" for address in others])
                 self.assertNotIn(

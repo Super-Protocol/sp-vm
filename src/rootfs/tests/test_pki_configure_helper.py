@@ -383,7 +383,9 @@ class ReadNvtrustTest(unittest.TestCase):
             rendered["pki_authority"]["pccsUrl"],
             "https://pccs.example/sgx/certification/v4/",
         )
-        self.assertNotIn("pccsUrl", helper.build_sync_client_pki_authority(config())["pki_authority"])
+        local = helper.build_sync_client_pki_authority(config())["pki_authority"]
+        self.assertEqual(local["pccsUrl"], "https://127.0.0.1:8081/sgx/certification/v4/")
+        self.assertEqual(local["pccsCaPem"], CA_PEM)
 
     def test_sync_client_forwards_pccs_on_the_discovery_path(self):
         rendered = helper.build_sync_client_pki_authority({
@@ -454,7 +456,38 @@ import ssl
 CA_PEM = ssl.DER_cert_to_PEM_cert(ssl.create_default_context().get_ca_certs(binary_form=True)[0])
 
 
+def setUpModule():
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    ca = Path(tmp.name) / "pccs-local-ca.pem"
+    ca.write_text(CA_PEM)
+    patch = unittest.mock.patch.object(helper, "_LOCAL_PCCS_CA", ca)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 class ReadAttestationTest(unittest.TestCase):
+    def test_only_kds_keeps_local_pccs(self):
+        for data in (config(**FULL_PEER_INFO), self_assembly_config()):
+            data["attestation"] = {"snp": {"kdsUrl": "https://kds.example"}}
+            output = helper.build_sync_client_pki_authority(data)["pki_authority"]
+            self.assertEqual(output["pccsUrl"], "https://127.0.0.1:8081/sgx/certification/v4/")
+            self.assertEqual(output["pccsCaPem"], CA_PEM)
+            self.assertEqual(output["kdsUrl"], "https://kds.example")
+
+    def test_unavailable_local_trust_never_selects_public_pcs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "local.pem"
+            with unittest.mock.patch.object(helper, "_LOCAL_PCCS_CA", path):
+                with self.assertRaises(FileNotFoundError):
+                    helper.resolve_attestation({})
+                path.write_text("invalid")
+                with self.assertRaises(ValueError):
+                    helper.resolve_attestation({})
+                site = {"tdx": {"pccsUrl": "https://example.org"}}
+                self.assertNotIn("pccsCaPem", helper.resolve_attestation({"attestation": site})["tdx"])
+
+
     def test_mode_is_ignored_and_both_services_are_independent(self):
         for legacy in ("offline", "online", "unknown", None):
             self.assertEqual(helper.parse_attestation({"attestation": {"mode": legacy}}), {})
@@ -1419,6 +1452,8 @@ class SelfAssemblySyncClientConfig(unittest.TestCase):
         self.assertEqual(
             self.rendered()["pki_authority"],
             {
+                "pccsUrl": "https://127.0.0.1:8081/sgx/certification/v4/",
+                "pccsCaPem": CA_PEM,
                 "networkID": "swarm-9f1c0c5e",
                 "caDiscovery": "peers",
                 "servers": [
@@ -1498,21 +1533,17 @@ class SelfAssemblySyncClientConfig(unittest.TestCase):
                 "  networkID: swarm-9f1c0c5e\n"
                 "  servers:\n"
                 "  - 10.0.0.4:9443\n"
-                "  - 10.0.0.6:9443\n",
+                "  - 10.0.0.6:9443\n"
+                "  pccsUrl: https://127.0.0.1:8081/sgx/certification/v4/\n"
+                "  pccsCaPem: |\n"
+                + "".join("    " + line for line in CA_PEM.splitlines(keepends=True)),
             )
 
 
-class LegacySyncClientConfigIsByteIdentical(unittest.TestCase):
-    """The orchestrator path's rendered sync-client config, byte for byte.
+class LegacySyncClientConfig(unittest.TestCase):
+    """Preserve the orchestrator fields and append scoped PCCS settings."""
 
-    D6 claims `cluster.sh` is unchanged by construction. This is the claim's
-    other half: not just that the mode decision is the same, but that the file
-    the sync client actually reads is the same string it was before the gate
-    existed. A diff here is a change to every cluster.sh, OpenStack, GCP and
-    bare-metal swarm.
-    """
-
-    def test_a_join_config_renders_the_same_bytes(self):
+    def test_a_join_config_appends_pccs(self):
         data = config(**FULL_PEER_INFO)
         data["swarm_db"]["advertise_addr"] = "10.0.0.11"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1531,7 +1562,10 @@ class LegacySyncClientConfigIsByteIdentical(unittest.TestCase):
                 "    -----END CERTIFICATE-----\n"
                 "  networkID: swarm\n"
                 "  servers:\n"
-                "  - 10.0.0.10:9443\n",
+                "  - 10.0.0.10:9443\n"
+                "  pccsUrl: https://127.0.0.1:8081/sgx/certification/v4/\n"
+                "  pccsCaPem: |\n"
+                + "".join("    " + line for line in CA_PEM.splitlines(keepends=True)),
             )
 
     def test_the_real_cluster_sh_renderer_produces_that_config(self):
@@ -2017,6 +2051,14 @@ class RootNetworkIdRendering(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     helper.read_network_id({"networkID": value}, required=False)
+
+    def test_local_pccs_on_init_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._configure(tmp, self_assembly_config()), 0)
+            rendered = yaml.safe_load(self.output_path.read_text())
+            for output in (rendered, helper.restore_template(copy.deepcopy(rendered))):
+                self.assertEqual(output["tdx"]["pccsUrl"], "https://127.0.0.1:8081/sgx/certification/v4/")
+                self.assertEqual(output["tdx"]["pccsCaPem"], CA_PEM)
 
     def test_cert_generator_preserves_both_services_on_init_and_restore(self):
         data = self_assembly_config()

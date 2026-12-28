@@ -1,7 +1,7 @@
 # Site PCCS for offline Intel TDX attestation
 
-Offline mode does not run a PCCS inside the guest. The host and the guest
-both fetch collateral from one site PCCS. That service is Intel's
+Setting `attestation.tdx.pccsUrl` disables the guest PCCS. Configure the
+host separately to use the same site PCCS. That service is Intel's
 `sgx-dcap-pccs`, installed and operated outside this repository. The trust
 anchor stays the Intel-signed PCK certificate and TCB info.
 

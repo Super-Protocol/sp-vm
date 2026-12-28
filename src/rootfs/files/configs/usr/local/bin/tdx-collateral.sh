@@ -1,6 +1,6 @@
 #!/bin/bash
 # Retain the guest QCNL setup pending a hardware test without QPL.
-# WASM clients select their endpoints independently.
+# Publish only the public TLS certificate to guest WASM clients.
 
 set -euo pipefail
 
@@ -19,11 +19,26 @@ source_kind="$(python3 "$helper" apply-tdx-collateral \
 qpl_bundle="${SP_TDX_COLLATERAL_QPL_BUNDLE:-/etc/swarm/pccs-qpl-bundle.pem}"
 system_bundle="${SP_TDX_COLLATERAL_SYSTEM_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 
+local_ca="${SP_TDX_COLLATERAL_LOCAL_CA:-/etc/swarm/pccs-local-ca.pem}"
 if [[ "$source_kind" == local ]]; then
     rm -f "$qpl_env" "$qpl_bundle"
     systemctl start pccs.service
     systemctl is-active --quiet pccs.service
+    # Export just the leaf, never the private key or additional trust anchors.
+    mkdir -p "$(dirname "$local_ca")"
+    staged="$(mktemp "$local_ca.XXXXXXXX")"
+    trap 'rm -f "$staged"' EXIT
+    openssl x509 -in "${PCCS_DIR:-/opt/intel/sgx-dcap-pccs}/ssl_key/file.crt" -out "$staged"
+    # The base path may return HTTP 404. Only require a verified HTTPS response.
+    pin="$(openssl x509 -in "$staged" -pubkey -noout | openssl pkey -pubin -outform DER |
+        openssl dgst -sha256 -binary | openssl base64 -A)"
+    curl -q --silent --show-error --noproxy '*' --cacert "$staged" --pinnedpubkey "sha256//$pin" \
+        --retry 20 --retry-delay 1 --retry-connrefused --retry-max-time 45 \
+        --connect-timeout 2 --max-time 5 --output /dev/null https://127.0.0.1:8081/
+    chmod 0644 "$staged"
+    mv -f "$staged" "$local_ca"
 else
+    rm -f "$local_ca"
     if [[ -s "$ca" ]]; then
         cat "$system_bundle" "$ca" > "$qpl_bundle"
     else
