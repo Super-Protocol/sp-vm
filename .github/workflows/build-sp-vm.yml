@@ -17,6 +17,10 @@ on:
         options:
           - debug
           - release
+      build-only:
+        description: Validate the image without signing, uploading or creating a release
+        type: boolean
+        default: false
       upload-to-storj:
         required: false
         type: boolean
@@ -173,7 +177,14 @@ jobs:
         if: always()
         run: rm -f github_token ghcr_token
 
+      - name: Check image output
+        if: ${{ inputs.build-only }}
+        run: |
+          test -s "out/sp-vm-${SP_VM_IMAGE_VERSION}.img.zst"
+          test -s out/vm.json
+
       - name: Publish Reference Values (CoRIM)
+        if: ${{ !inputs.build-only }}
         uses: ./.github/actions/reference-values
         with:
           build: ${{ env.SP_VM_IMAGE_VERSION }}
@@ -182,7 +193,7 @@ jobs:
           signing-jwk: ${{ secrets.REFERENCE_VALUES_SIGNING_JWK }}
 
       - name: Upload files to Storj
-        if: ${{ inputs.upload-to-storj }}
+        if: ${{ !inputs.build-only && inputs.upload-to-storj }}
         working-directory: out
         run: |
           function upload_file() {
@@ -210,17 +221,17 @@ jobs:
           upload_file "rootfs_hash.txt";
 
       - name: Authenticate to GCP
-        if: ${{ inputs.upload-to-gcp }}
+        if: ${{ !inputs.build-only && inputs.upload-to-gcp }}
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_IMAGE_UPLOADER }}
 
       - name: Set up Cloud SDK
-        if: ${{ inputs.upload-to-gcp }}
+        if: ${{ !inputs.build-only && inputs.upload-to-gcp }}
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Upload image to GCP and create compute image
-        if: ${{ inputs.upload-to-gcp }}
+        if: ${{ !inputs.build-only && inputs.upload-to-gcp }}
         working-directory: out
         env:
           GCP_SA_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_IMAGE_UPLOADER }}
@@ -265,6 +276,7 @@ jobs:
           gsutil rm "${SOURCE_URI}"
 
       - name: Create Release
+        if: ${{ !inputs.build-only }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.SP_VM_IMAGE_VERSION }}
