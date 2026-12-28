@@ -378,6 +378,7 @@ class ReadNvtrustTest(unittest.TestCase):
             },
         })
         self.assertEqual(rendered["pki_authority"]["attestationMode"], "offline")
+        self.assertEqual(rendered["pki_authority"]["pccsCaPem"].strip(), CA.strip())
         self.assertEqual(
             rendered["pki_authority"]["pccsUrl"],
             "https://pccs.example/sgx/certification/v4/",
@@ -396,6 +397,7 @@ class ReadNvtrustTest(unittest.TestCase):
             },
         })
         self.assertEqual(rendered["pki_authority"]["attestationMode"], "offline")
+        self.assertEqual(rendered["pki_authority"]["pccsCaPem"].strip(), CA.strip())
         self.assertEqual(
             rendered["pki_authority"]["pccsUrl"],
             "https://pccs.example/sgx/certification/v4/",
@@ -461,11 +463,17 @@ class ReadAttestationTest(unittest.TestCase):
             {"mode": "online"},
         )
 
-    def test_offline_requires_url_and_ca(self):
+    def test_offline_accepts_public_tls(self):
+        settings = {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example"}}
+        rendered = {}
+        helper.apply_sync_client_attestation(rendered, {"attestation": settings})
+        self.assertNotIn("pccsCaPem", rendered)
+        self.assertEqual(rendered["pccsUrl"], "https://pccs.example/sgx/certification/v4/")
+
+    def test_offline_requires_url_and_valid_optional_ca(self):
         for section in (
             {"mode": "offline"},
             {"mode": "offline", "tdx": {}},
-            {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/sgx/certification/v4/"}},
             {"mode": "offline", "tdx": {"pccsUrl": "http://pccs.example/", "pccsCaPem": CA_PEM}},
             {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/", "pccsCaPem": "nope"}},
             {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example/other", "pccsCaPem": CA_PEM}},
@@ -598,6 +606,18 @@ class ReadAttestationTest(unittest.TestCase):
             self.assertEqual(ca.read_text(encoding="utf-8"), CA_PEM)
             self.assertEqual(mode.read_text(encoding="utf-8").strip(), "offline")
 
+    def test_public_pccs_removes_the_previous_site_ca(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = root / "site.pem"
+            ca.write_text(CA_PEM, encoding="utf-8")
+            helper.apply_tdx_collateral(
+                {"attestation": {"mode": "offline", "tdx": {"pccsUrl": "https://pccs.example"}}},
+                root / "qcnl", ca, root / "mode",
+            )
+            self.assertFalse(ca.exists())
+            self.assertTrue(json.loads((root / "qcnl").read_text())["use_secure_cert"])
+
     def test_apply_collateral_rejects_non_tdx_before_writing(self):
         data = {
             "attestation": {
@@ -649,8 +669,7 @@ class ReadAttestationTest(unittest.TestCase):
         sync = (SRC / "rootfs/files/configs/usr/local/bin/pki-authority-sync.sh").read_text(
             encoding="utf-8"
         )
-        self.assertIn("/etc/swarm/pccs-site-ca.pem", sync)
-        self.assertIn('export NODE_EXTRA_CA_CERTS="$site_ca"', sync)
+        self.assertNotIn("NODE_EXTRA_CA_CERTS", sync)
 
 
 # --- SUP-981: the self-assembly gate ----------------------------------------
@@ -2112,6 +2131,20 @@ class RootNetworkIdRendering(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     helper.read_network_id({"networkID": value}, required=False)
+
+    def test_cert_generator_receives_only_scoped_tdx_settings(self):
+        data = self_assembly_config()
+        data["attestation"] = {
+            "mode": "offline",
+            "tdx": {"pccsUrl": "https://pccs.example", "pccsCaPem": CA_PEM},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._configure(tmp, data), 0)
+            rendered = yaml.safe_load(self.output_path.read_text(encoding="utf-8"))
+            self.assertEqual(rendered["tdx"], {
+                "pccsUrl": "https://pccs.example/sgx/certification/v4/",
+                "pccsCaPem": CA_PEM,
+            })
 
     def test_run_configure_renders_the_declared_network_id(self):
         self.assertEqual(

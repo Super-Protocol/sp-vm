@@ -2004,6 +2004,8 @@ def apply_sync_client_attestation(rendered_pki_authority: dict, config_data: dic
     rendered_pki_authority["attestationMode"] = attestation["mode"]
     if attestation["mode"] == "offline":
         rendered_pki_authority["pccsUrl"] = attestation["pccsUrl"]
+        if "pccsCaPem" in attestation:
+            rendered_pki_authority["pccsCaPem"] = attestation["pccsCaPem"]
 
 
 def read_attestation(config_data: dict) -> dict:
@@ -2049,6 +2051,8 @@ def read_attestation(config_data: dict) -> dict:
         )
     pccs_url = normalize_pccs_url(pccs_url)
 
+    if "pccsCaPem" not in tdx:
+        return {"mode": "offline", "pccsUrl": pccs_url}
     pccs_ca = tdx.get("pccsCaPem")
     if isinstance(pccs_ca, str):
         pccs_ca = pccs_ca.strip()
@@ -2124,8 +2128,11 @@ def apply_tdx_collateral(
             render_qcnl(attestation["pccsUrl"], True),
             encoding="utf-8",
         )
-        ca_path.parent.mkdir(parents=True, exist_ok=True)
-        ca_path.write_text(attestation["pccsCaPem"], encoding="utf-8")
+        if "pccsCaPem" in attestation:
+            ca_path.parent.mkdir(parents=True, exist_ok=True)
+            ca_path.write_text(attestation["pccsCaPem"], encoding="utf-8")
+        else:
+            ca_path.unlink(missing_ok=True)
     return attestation["mode"]
 
 
@@ -2194,6 +2201,7 @@ def run_configure(template_path: Path, output_path: Path, mode: str = VM_MODE_IN
 
         swarm_config_path = Path("/sp/swarm/config.yaml")
         nvtrust = None
+        swarm_config = {}
         network_id = None
         if swarm_config_path.exists():
             swarm_config = load_swarm_config(swarm_config_path)
@@ -2212,6 +2220,12 @@ def run_configure(template_path: Path, output_path: Path, mode: str = VM_MODE_IN
         rendered_data = patch_template(
             template_data, network_type, nvtrust, network_id
         )
+
+        attestation = read_attestation(swarm_config)
+        if attestation["mode"] == "offline":
+            rendered_data["tdx"] = {
+                k: v for k, v in attestation.items() if k != "mode"
+            }
 
         if mode == VM_MODE_RESTORE:
             # Last, so the import entries carry none of the fields patch_template

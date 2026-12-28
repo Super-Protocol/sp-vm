@@ -33,7 +33,11 @@ if [[ "$mode" == "online" ]]; then
     systemctl start pccs.service
     systemctl is-active --quiet pccs.service
 else
-    cat "$system_bundle" "$ca" > "$qpl_bundle"
+    if [[ -s "$ca" ]]; then
+        cat "$system_bundle" "$ca" > "$qpl_bundle"
+    else
+        rm -f "$qpl_bundle"
+    fi
     if systemctl cat pccs.service >/dev/null 2>&1; then
         systemctl disable --now pccs.service
         if systemctl is-active --quiet pccs.service; then
