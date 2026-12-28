@@ -354,6 +354,18 @@ class ReadNvtrustTest(unittest.TestCase):
         )
         self.assertEqual(rendered["pki_authority"]["attestationMode"], "online")
 
+    def test_sync_client_keeps_amd_mirror_settings_for_pinned_and_discovered_roots(self):
+        settings = {
+            "kdsUrl": "https://mirror.example/amd",
+            "checkRevocation": True,
+            "crlRefreshMinutes": 60,
+        }
+        for data in (config(**FULL_PEER_INFO), self_assembly_config()):
+            data["pki_authority"].update(settings)
+            rendered = helper.build_sync_client_pki_authority(data)["pki_authority"]
+            self.assertEqual({key: rendered[key] for key in settings}, settings)
+            self.assertEqual(rendered["attestationMode"], "online")
+
     def test_sync_client_records_offline_attestation_mode(self):
         rendered = helper.build_sync_client_pki_authority({
             **config(**FULL_PEER_INFO),
