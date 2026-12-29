@@ -1,4 +1,5 @@
 [Unit]
+StartLimitIntervalSec=0
 Description=Populate /sp with the provider_config (on-premise disk / GCP s3fs / Azure blob)
 After=network-online.target
 Wants=network-online.target
@@ -10,8 +11,10 @@ Type=oneshot
 RemainAfterExit=yes
 Restart=on-failure
 RestartSec=60
-StartLimitInterval=0
 ExecStart=/usr/local/bin/provider-config.sh start
+# A failed provider start drops the dependent job before its Restart=
+# policy applies. Queue it again after recovery, without blocking on After=.
+ExecStartPost=/usr/bin/systemctl --no-block start tdx-collateral.service
 ExecStop=-/usr/local/bin/provider-config.sh stop
 StandardOutput=journal
 StandardError=journal

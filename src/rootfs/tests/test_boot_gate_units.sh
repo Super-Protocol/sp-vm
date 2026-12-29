@@ -237,6 +237,12 @@ for unit_name in swarm-init.service swarm-images-load.service pki-cert-init.serv
         || fail "$unit_name: the console block would not say what stays down while this unit fails"
 done
 
+# A provider recovery must queue collateral again without an ordering deadlock.
+provider="$(unit_path provider-config.service)" || fail "provider-config.service missing"
+grep -Fxq 'ExecStartPost=/usr/bin/systemctl --no-block start tdx-collateral.service' "$provider" \
+    || fail "provider recovery does not requeue collateral asynchronously"
+grep -Fxq 'StartLimitIntervalSec=0' "$provider" || fail "provider retries may hit the start limit"
+
 # pki-vm-mode's wait for /sp lives inside its own script, and must stay well
 # inside the attempt it runs in - otherwise the wait eats the attempt and the
 # helper never runs.
